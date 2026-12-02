@@ -3,6 +3,7 @@ import { uniform, PI } from 'three/tsl';
 import { wgslTagFn, rayStruct, ndcToCameraRay } from 'three-mesh-bvh/webgpu';
 import { rand3, RNG_INDEX_APERTURE_SAMPLE } from '../nodes/random.wgsl.js';
 import { PhysicalCamera } from '../../objects/PhysicalCamera.js';
+import { expandByNearPlane } from './nearPlaneBounds.js';
 
 // aperture sampling helpers
 const sampleCircle = wgslTagFn/* wgsl */`
@@ -81,8 +82,8 @@ const rotateVector = wgslTagFn/* wgsl */`
 PhysicalCamera.prototype.getCameraRayFn = function getCameraRayFn() {
 
 	// camera transform fields
-	const invViewProjectionMatrix = uniform( new Matrix4() );
 	const cameraWorldMatrix = uniform( new Matrix4() );
+	const inverseProjectionMatrix = uniform( new Matrix4() );
 
 	// bokeh shape fields
 	const focusDistance = uniform( 0 );
@@ -92,11 +93,12 @@ PhysicalCamera.prototype.getCameraRayFn = function getCameraRayFn() {
 	const anamorphicRatio = uniform( 1 );
 
 	const fn = wgslTagFn/* wgsl */`
-		fn getCameraRay( uv: vec2f, resolution: vec2f, ray: ptr<function, ${ rayStruct }> ) -> bool {
+		fn getCameraRay( pixel: vec2u, sample: vec2f, resolution: vec2f, ray: ptr<function, ${ rayStruct }> ) -> bool {
 
 			// base ray
+			let uv = ( vec2f( pixel ) + sample ) / resolution;
 			let ndc = uv * 2.0 - vec2f( 1.0 );
-			*ray = ${ ndcToCameraRay }( ndc, ${ invViewProjectionMatrix } );
+			*ray = ${ ndcToCameraRay }( ndc, ${ cameraWorldMatrix }, ${ inverseProjectionMatrix } );
 
 			// camera state
 			let forward = normalize( ( ${ cameraWorldMatrix } * vec4f( 0.0, 0.0, - 1.0, 0.0 ) ).xyz );
@@ -134,8 +136,8 @@ PhysicalCamera.prototype.getCameraRayFn = function getCameraRayFn() {
 		this.updateMatrixWorld();
 		this.updateProjectionMatrix();
 
-		invViewProjectionMatrix.value.multiplyMatrices( this.matrixWorld, this.projectionMatrixInverse );
 		cameraWorldMatrix.value.copy( this.matrixWorld );
+		inverseProjectionMatrix.value.copy( this.projectionMatrixInverse );
 
 		focusDistance.value = this.focusDistance;
 		bokehSize.value = this.bokehSize;
@@ -146,6 +148,15 @@ PhysicalCamera.prototype.getCameraRayFn = function getCameraRayFn() {
 
 	};
 
-	return { fn, update };
+	// the near plane, widened by the aperture
+	const getRayOriginBounds = ( target, boundsToWorld ) => {
+
+		const aperture = this.bokehSize * 0.5 * 1e-3 * Math.max( this.anamorphicRatio, 1 / this.anamorphicRatio );
+		boundsToWorld.copy( this.matrixWorld );
+		return expandByNearPlane( this, target ).expandByScalar( aperture );
+
+	};
+
+	return { fn, update, getRayOriginBounds };
 
 };

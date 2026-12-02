@@ -1,8 +1,5 @@
-import { Matrix4, Vector2 } from 'three/webgpu';
+import { Vector2 } from 'three/webgpu';
 import { PathTracerMegaKernel } from './compute/PathTracerMegaKernel.js';
-import { EquirectHdrInfoNode } from './EquirectHdrInfoNode.js';
-import { EquirectBackgroundInfo } from './EquirectBackgroundInfo.js';
-import { LightsInfoNode } from './LightsInfoNode.js';
 import { FILTER_GLOSSY_DISABLED } from './nodes/material.wgsl.js';
 import { PathTracerBackend } from './PathTracerBackend.js';
 
@@ -14,56 +11,10 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 
 		super( renderer );
 
-		// options
-		this.envInfo = new EquirectHdrInfoNode();
-
-		// every pixel in a tile finishes its sample in one dispatch, so the counts follow from how
-		// far through the tile cycle the render is and need no GPU work to measure
-		this._completedSamples = 0;
-		this._tileProgress = 0;
-
 		// kernels
 		this.kernel = new PathTracerMegaKernel( ).setWorkgroupSize( 8, 8, 1 );
-		this.kernel.envInfo = this.envInfo;
-
-		this.backgroundInfo = new EquirectBackgroundInfo();
-		this.kernel.backgroundInfo = this.backgroundInfo;
-
-		this.lightsInfo = new LightsInfoNode();
-		this.kernel.lightsInfo = this.lightsInfo;
-
-	}
-
-	resetSeed() {
-
-		this.kernel.seed = 0;
-
-	}
-
-	reset() {
-
-		super.reset();
-		this._completedSamples = 0;
-		this._tileProgress = 0;
-
-	}
-
-	async getSampleCountsAsync() {
-
-		if ( this.lowResMode ) {
-
-			return { min: 0, max: 0, avg: 0 };
-
-		}
-
-		const completed = this._completedSamples;
-		const progress = this._tileProgress;
-
-		return {
-			min: progress === 1 ? completed + 1 : completed,
-			max: completed + 1,
-			avg: completed + progress,
-		};
+		this.kernel.context.clampDirect = this.clampDirect;
+		this.kernel.context.clampIndirect = this.clampIndirect;
 
 	}
 
@@ -85,16 +36,21 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 	setRandom( random ) {
 
 		this.kernel.context.random = random;
-		this.kernel.needsUpdate = true;
-		this.reset();
+		this.rebuild();
 
 	}
 
-	setMaterial( material ) {
+	setShadingModel( shadingModel ) {
 
-		this.kernel.material = material.getData();
-		this.kernel.needsUpdate = true;
-		this.reset();
+		this.kernel.context.shadingModel = shadingModel;
+		this.rebuild();
+
+	}
+
+	setCameraUniforms( cameraUniforms ) {
+
+		this.kernel.context.camera = cameraUniforms;
+		this.rebuild();
 
 	}
 
@@ -106,24 +62,11 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 
 	}
 
-	setClamping( direct, indirect ) {
+	setLightsInfo( lightsInfo ) {
 
-		this.kernel.clampDirect = direct;
-		this.kernel.clampIndirect = indirect;
-		this.reset();
-
-	}
-
-	setEnvironment( envMap ) {
-
-		this.envInfo.updateFrom( envMap );
-
-	}
-
-	setLights( lights ) {
-
-		this.lightsInfo.updateFrom( this.renderer, lights );
-		this.reset();
+		this.kernel.lightsInfo = lightsInfo;
+		this.kernel.envInfo = lightsInfo.envInfo;
+		this.rebuild();
 
 	}
 
@@ -134,34 +77,10 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 
 	}
 
-	setEnvironmentParams( envMapIntensity, envMapRotation ) {
+	setBackgroundInfo( backgroundInfo ) {
 
-		const { envInfo } = this;
-		const rotationMatrix = new Matrix4().makeRotationFromEuler( envMapRotation ).invert();
-		envInfo.rotationNode.value.setFromMatrix4( rotationMatrix );
-		envInfo.intensityNode.value = envMapIntensity;
-
-	}
-
-	setBackground( background ) {
-
-		const { backgroundInfo } = this;
-		backgroundInfo.dispose();
-		backgroundInfo.map = background;
-
-	}
-
-	setBackgroundParams(
-		backgroundIntensity,
-		backgroundRotation,
-		backgroundBlurriness,
-	) {
-
-		const { backgroundInfo } = this;
-		const rotationMatrix = new Matrix4().makeRotationFromEuler( backgroundRotation ).invert();
-		backgroundInfo.rotationNode.value.copy( rotationMatrix );
-		backgroundInfo.intensity = backgroundIntensity;
-		backgroundInfo.blur = backgroundBlurriness;
+		this.kernel.backgroundInfo = backgroundInfo;
+		this.rebuild();
 
 	}
 
@@ -172,14 +91,21 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 
 	}
 
+	compileKernels() {
+
+		super.compileKernels( [ this.kernel ] );
+
+	}
+
 	*createRenderTask() {
 
 		const {
-			renderer,
 			kernel,
 			maxBounces,
 			maxTransparentBounces,
 			maxSubsurfaceBounces,
+			maxFogBounces,
+			cameraInVolume,
 
 			outputTarget,
 			sampleCountTarget,
@@ -195,12 +121,17 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 		kernel.maxBounces = maxBounces;
 		kernel.maxTransparentBounces = maxTransparentBounces;
 		kernel.maxSubsurfaceBounces = maxSubsurfaceBounces;
+		kernel.maxFogBounces = maxFogBounces;
+		kernel.cameraInVolume = Number( cameraInVolume );
 
-		// compile the kernel before its first dispatch
-		yield* this.compileKernels( [ kernel ] );
+		// each render gets its own seed without "stableNoise"
+		kernel.globalSeed = this.stableNoise ? 0 : kernel.globalSeed + 1;
 
-		// number of tile cycles that have finished, ie. the sample count every pixel has reached
+		// Number of tile cycles that have finished, ie. the sample count every pixel has reached
 		let completedSamples = 0;
+
+		// the dispatches of the current update
+		let updateDispatches = 0;
 
 		while ( true ) {
 
@@ -210,6 +141,7 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 			kernel.accumulateAux = this.auxTarget ? 1 : 0;
 			if ( this.maxSamples !== 0 && completedSamples >= this.maxSamples ) {
 
+				updateDispatches = 0;
 				yield;
 				continue;
 
@@ -221,10 +153,7 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 			tiles.x = Math.ceil( Math.sqrt( budgetTiles ) );
 			tiles.y = Math.ceil( budgetTiles / tiles.x );
 
-			// every pixel in a tile finishes its sample in a single dispatch, so the sample counts
-			// can be derived from how far through the tile cycle we are without reading anything back
 			const tileCount = this.lowResMode ? 1 : tiles.x * tiles.y;
-			let completedTiles = 0;
 
 			const tileSize = kernel.tileSize;
 			if ( lowResMode ) {
@@ -238,14 +167,14 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 			}
 
 			const dispatchSize = kernel.getDispatchSize( tileSize.x, tileSize.y );
-			kernel.seed += 1;
 
-			// Swap targets to support devices without <rgba32float, read_write> textures
-			// Copy latest data to a new outputTarget to keep the appearance
-			renderer.copyTextureToTexture( this.outputTarget, this.prevOutputTarget );
-			[ this.outputTarget, this.prevOutputTarget ] = [ this.prevOutputTarget, this.outputTarget ];
-			kernel.prevOutputTarget = this.prevOutputTarget;
-			kernel.outputTarget = this.outputTarget;
+			// a frame rendered in one tile takes as many samples per update as fit in the budget
+			let updateSamples = 1;
+			if ( tileCount === 1 && ! lowResMode ) {
+
+				updateSamples = Math.max( 1, Math.floor( this.frameBudget / ( _size.x * _size.y ) ) );
+
+			}
 
 			for ( let x = 0; x < tiles.x; x ++ ) {
 
@@ -254,12 +183,13 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 					kernel.offset.set( x, y ).multiply( tileSize );
 					this.dispatch( kernel, dispatchSize );
 
-					// in low res mode the tiles past the first fall outside the target and do no work
-					completedTiles = Math.min( completedTiles + 1, tileCount );
-					this._completedSamples = completedSamples;
-					this._tileProgress = completedTiles / tileCount;
+					updateDispatches ++;
+					if ( updateDispatches >= updateSamples ) {
 
-					yield;
+						updateDispatches = 0;
+						yield;
+
+					}
 
 				}
 
@@ -276,8 +206,6 @@ export class MegaKernelPathTracer extends PathTracerBackend {
 		super.dispose();
 
 		// TODO: dispose of all buffers
-		this.envInfo.dispose();
-		this.lightsInfo.dispose();
 		this.kernel.dispose();
 
 	}

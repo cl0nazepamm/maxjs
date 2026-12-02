@@ -7,6 +7,9 @@
 [![twitter](https://flat.badgen.net/badge/twitter/@garrettkjohnson/?icon&label)](https://twitter.com/garrettkjohnson)
 [![sponsors](https://img.shields.io/github/sponsors/gkjohnson?style=flat-square&color=1da1f2)](https://github.com/sponsors/gkjohnson/)
 
+> [!WARNING]
+> The WebGPU path tracer is not yet stable and relies on three-mesh-bvh APIs that may change between releases. Lock the three-mesh-bvh version for now.
+
 ![](./docs/banner.webp)
 
 Path tracing project using [three-mesh-bvh](https://github.com/gkjohnson/three-mesh-bvh) and WebGPU compute shaders to accelerate high quality, physically based rendering on the GPU.
@@ -108,6 +111,8 @@ See the [docs site](https://gkjohnson.github.io/tools/docs/three-gpu-pathtracer/
 
 The same documentation is also available as markdown in [API.md](./src/webgpu/API.md).
 
+The [@react-three/fiber](https://r3f.docs.pmnd.rs/) components from "three-gpu-pathtracer/r3f" are documented in their own [README](./src/r3f/README.md) and [API.md](./src/r3f/API.md).
+
 # Gotchas
 
 - The project requires WebGPU.
@@ -163,6 +168,10 @@ The same documentation is also available as markdown in [API.md](./src/webgpu/AP
 
 <p align="center">
 <img src="./docs/sasha-ring.webp" />
+</p>
+
+<p align="center">
+<img src="./docs/monster.webp" />
 </p>
 
 ### Resources

@@ -6,6 +6,7 @@ export const constants = wgsl( /* wgsl */ `
 
 	const PI: f32 = 3.141592653589793;
 	const EPSILON: f32 = 1e-5;
+	const ONE_MINUS_EPSILON: f32 = 0.99999994; // the largest f32 below 1
 	const MIN_ROUGHNESS: f32 = 1e-3;
 	const MIN_INCIDENT_COS: f32 = 1e-3;
 
@@ -18,6 +19,17 @@ export const scatterRecordStruct = new StructTypeNode( {
 	pdf: 'float',
 }, 'ScatterRecord' );
 
+// a material's volume, from the shading model's "getMaterialMedium": whether it's a fog volume or a closed volume
+// a refracted path enters, and its coefficients, zero extinction for none
+export const materialMediumStruct = new StructTypeNode( {
+	extinction: 'vec3f',
+	fogVolume: 'bool',
+	multiscatterColor: 'vec3f',
+	scatterStrength: 'float',
+	scatterAnisotropy: 'float',
+	volume: 'bool',
+}, 'MaterialMedium' );
+
 export const transmissionFresnelStruct = new StructTypeNode( {
 	reflectance: 'vec3f',
 	transmittance: 'vec3f',
@@ -25,12 +37,13 @@ export const transmissionFresnelStruct = new StructTypeNode( {
 }, 'TransmissionFresnel' );
 
 // NOTE: all "*Map" fields are bit-packed integers of texture index & settings:
-// bits 0-22: texture index
-// bits 23-25: uv channel
-// bits 26-27: wrapS setting
-// bits 28-29: wrapT setting
-// bit 30: filter setting
-// bit 31: negative bit used for indicating unused texture
+// bits 0-21: texture index
+// bits 22-24: uv channel
+// bits 25-26: wrapS setting
+// bits 27-28: wrapT setting
+// bit 29: filter setting
+// bit 30: sRGB encoded
+// bit 31: unused
 export const materialStruct = new StructTypeNode( {
 	// offset 0
 	color: 'vec3',
@@ -92,15 +105,12 @@ export const materialStruct = new StructTypeNode( {
 
 	// offset 48 floats
 	alphaMap: 'int',
-
-	castShadow: 'int', // actually a boolean
 	opacity: 'float',
 	alphaTest: 'float',
+	side: 'float',
 
 	// offset 52 floats
-	side: 'float',
 	matte: 'int', // actually a boolean
-
 	sheen: 'float',
 	// offset 56 floats
 	sheenColor: 'vec3',
@@ -120,6 +130,8 @@ export const materialStruct = new StructTypeNode( {
 	anisotropyRotation: 'float',
 	// offset 68 floats
 	anisotropyMap: 'int',
+	bumpMap: 'int',
+	bumpScale: 'float',
 
 	// offset 72 floats
 	mapTransform: 'mat3',
@@ -156,14 +168,36 @@ export const materialStruct = new StructTypeNode( {
 
 	// offset 264 floats
 	anisotropyMapTransform: 'mat3',
-
 	// offset 276 floats
+	bumpMapTransform: 'mat3',
+
+	// offset 288 floats
 	// the volume's scattering, from "KHR_materials_scatter"
 	multiscatterColor: 'vec3',
 	scatterStrength: 'float',
 	scatterAnisotropy: 'float',
-	// total size = 284
+
+	// offset 293 floats
+	// -1 without material graphs
+	graphIndex: 'int',
+	// total size = 296
 }, 'Material' );
+
+// A ray's surface hit. "normal" is the face normal on the hit side, "side" is -1 for back face hits and
+// objectIndex < 0 encodes a miss
+export const hitRecordStruct = new StructTypeNode( {
+	barycoord: 'vec3f',
+	objectIndex: 'int',
+
+	normal: 'vec3f',
+	side: 'float',
+
+	indices: 'vec3u',
+	dist: 'float',
+
+	// the bounce the surface was hit at
+	bounce: 'uint',
+}, 'HitRecord' );
 
 export const surfaceRecordStruct = new StructTypeNode( {
 	// surface type
@@ -185,16 +219,17 @@ export const surfaceRecordStruct = new StructTypeNode( {
 	diffuseRoughness: 'f32',
 	metalness: 'f32',
 	anisotropy: 'f32',
+	anisotropyVector: 'vec2f',
 	color: 'vec3f',
 	emission: 'vec3f',
 	opacity: 'f32',
+	matte: 'bool',
 
 	// transmission
 	ior: 'f32',
 	transmission: 'f32',
 	thinWall: 'bool',
-	attenuationColor: 'vec3f',
-	attenuationDistance: ' f32',
+	dispersion: 'f32',
 
 	// clearcoat
 	clearcoatNormal: 'vec3f',
@@ -217,13 +252,6 @@ export const surfaceRecordStruct = new StructTypeNode( {
 	specularColor: 'vec3f',
 	specularIntensity: 'f32',
 }, 'SurfaceRecord' );
-
-export const environmentInfoStruct = new StructTypeNode( {
-	rotation: 'mat3x3f',
-	intensity: 'float',
-	blur: 'float',
-	totalSum: 'float',
-}, 'EnvironmentInfo' );
 
 // Result of importance-sampling the environment map: a world-space direction,
 // its radiance, and the pdf (in solid-angle measure) of having sampled it.
@@ -260,6 +288,26 @@ export const lightRecordStruct = new StructTypeNode( {
 	emission: 'vec3f',
 	lightType: 'int',
 }, 'LightRecord' );
+
+// A light tree node. Leaves have an emissive triangle instead of children
+export const lightTreeNodeStruct = new StructTypeNode( {
+	boundsMin: 'vec3f',
+	power: 'float',
+	boundsMax: 'vec3f',
+	isLeaf: 'bool',
+	firstChildIndex: 'uint',
+	secondChildIndex: 'uint',
+	emissiveTriangleIndex: 'uint',
+}, 'LightTreeNode' );
+
+// An emissive triangle and its leaf in the light tree
+export const emissiveTriangleStruct = new StructTypeNode( {
+	// the BVHComputeData object record and the triangle in that object's geometry
+	objectIndex: 'uint',
+	triangleIndex: 'uint',
+	leafNodeIndex: 'uint',
+	area: 'float',
+}, 'EmissiveTriangle' );
 
 export const lobeWeightsStruct = new StructTypeNode( {
 	diffuse: 'float',

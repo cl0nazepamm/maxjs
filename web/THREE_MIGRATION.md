@@ -47,9 +47,9 @@ rule (`tools/temporal-resize.playwright.js`). The r186 MaterialX normal-map edit
 (`MaterialXDocument.js`, `MaterialXNodeLibrary.js`) are dropped: r187's loader passes
 the Max-exported nested normal map pixel comparison unmodified.
 
-`vendor/three-gpu-pathtracer` is three-gpu-pathtracer `main` at `1df8ec7b8a`
-(2026-10-31, the r187 port; unreleased — 0.0.27 still binds struct storage buffers
-the r186 way). It peers on `three-mesh-bvh` `0.9.17` from `web/node_modules`.
+`vendor/three-gpu-pathtracer` is three-gpu-pathtracer `main` at `403849853d`
+(2026-12-02; unreleased — 0.0.28 still targets three-mesh-bvh 0.9's `BVHComputeData`
+storage). It peers on `three-mesh-bvh` `0.10.0` from `web/node_modules`.
 
 ## App-side safeguards still present
 

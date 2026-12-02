@@ -82,6 +82,41 @@ export function createPathTracer({ renderer, scene, camera, settings, onStatus =
         }
     }
 
+    // setScene is async and reads the environment only after the BVHs build, so the raw
+    // sources stay on the scene until every pending setScene settles. A PMREM is a
+    // CubeTexture, which the tracer converts with WebGL-only pixel reads. Path tracing draws
+    // no raster frames of the scene meanwhile. flush() re-applies the hold, so an HDRI
+    // swapped in mid-build is covered too; release only restores keys still holding the raw
+    // source, so an environment assigned during the build is kept.
+    let environmentHold = null;
+    function applyEnvironmentHold() {
+        ENVIRONMENT_KEYS.forEach(([key, source]) => {
+            const current = scene[key];
+            const raw = scene.userData[source];
+            if (!raw || !current || current.isColor || current === raw) return;
+            environmentHold.swapped.set(key, { raw, previous: current });
+            scene[key] = raw;
+        });
+    }
+    function releaseEnvironmentHold() {
+        environmentHold.swapped.forEach(({ raw, previous }, key) => {
+            if (scene[key] === raw) scene[key] = previous;
+        });
+        environmentHold = null;
+    }
+    function holdPathTraceEnvironment() {
+        environmentHold ??= { count: 0, swapped: new Map() };
+        environmentHold.count++;
+        applyEnvironmentHold();
+        const hold = environmentHold;
+        let released = false;
+        return () => {
+            if (released || environmentHold !== hold) return;
+            released = true;
+            if (--hold.count === 0) releaseEnvironmentHold();
+        };
+    }
+
     // In-place vertex edits keep the geometry, so its BVH is refit instead of rebuilt.
     function refitDeformedGeometry() {
         scene.traverse((object) => {
@@ -125,9 +160,11 @@ export function createPathTracer({ renderer, scene, camera, settings, onStatus =
 
     function flush() {
         const traced = syncLensCamera();
+        if (environmentHold) applyEnvironmentHold();
         if (dirty.scene || dirty.deforms) {
             if (dirty.deforms && !dirty.scene) refitDeformedGeometry();
-            withPathTraceEnvironment(() => tracer.setScene(scene, traced));
+            const release = holdPathTraceEnvironment();
+            tracer.setScene(scene, traced).catch(onError).finally(release);
             stampGeometryVersions();
             dirty.scene = dirty.deforms = dirty.transforms = dirty.materials = dirty.lights = dirty.environment = false;
             cameraChanged(traced);
@@ -227,6 +264,7 @@ export function createPathTracer({ renderer, scene, camera, settings, onStatus =
         },
 
         dispose() {
+            if (environmentHold) releaseEnvironmentHold();
             tracer?.dispose();
             tracer = null;
             loading = null;

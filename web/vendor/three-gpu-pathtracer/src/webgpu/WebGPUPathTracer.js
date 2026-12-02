@@ -1,4 +1,4 @@
-import { Box3, DataTexture, EventDispatcher, LinearFilter, MathUtils, Vector2, Scene, PerspectiveCamera, Color, NoToneMapping, FloatType, Timer, StorageTexture, MeshBasicNodeMaterial, Matrix4, WebGPUCoordinateSystem } from 'three/webgpu';
+import { Box3, DataTexture, RGBAFormat, EventDispatcher, LinearFilter, RepeatWrapping, ClampToEdgeWrapping, MathUtils, Vector2, Vector3, Scene, PerspectiveCamera, Color, NoToneMapping, HalfFloatType, Timer, MeshBasicNodeMaterial, Matrix3, Matrix4, WebGPUCoordinateSystem, RenderTarget, NormalBlending, NoBlending } from 'three/webgpu';
 import { uv, uniform, varying } from 'three/tsl';
 import { SkinnedMeshBVH, MeshBVH, SAH } from 'three-mesh-bvh';
 import { ndcToCameraRay, rayStruct, wgslTagFn } from 'three-mesh-bvh/webgpu';
@@ -7,32 +7,46 @@ import { RenderToScreenNodeMaterial } from './materials/RenderToScreenMaterial.j
 import { getDebugBoundsFunction } from './nodes/debugBounds.wgsl.js';
 import { MegaKernelPathTracer } from './MegaKernelPathTracer.js';
 import { WaveFrontPathTracer } from './WaveFrontPathTracer.js';
+import { LightsInfoNode } from './LightsInfoNode.js';
+import { EquirectBackgroundInfo } from './EquirectBackgroundInfo.js';
 import { CubeToEquirectGenerator } from '../utils/CubeToEquirectGenerator.js';
+import { toHalfFloatArray } from '../utils/TextureUtils.js';
+import { FrameWatchdog } from '../utils/FrameWatchdog.js';
 import { PathtracerBVHComputeData } from './nodes/PathtracerBVHComputeData.js';
 import { AtlasDebugMaterial } from './materials/debug/AtlasDebugMaterial.js';
 import { SampleDensityMaterial } from './materials/debug/SampleDensityMaterial.js';
 import { AuxDebugMaterial } from './materials/debug/AuxDebugMaterial.js';
 import { setCommonAttributes } from '../core/utils/GeometryPreparationUtils.js';
 import { getLights } from '../core/utils/sceneUpdateUtils.js';
-import { GltfCompliantMaterial } from './materials/GltfCompliantMaterial.js';
-import { TRANSMISSIVE_BACKGROUND_OVERLAY } from './constants.js';
-import * as RANDOM_BLUE_DITHER from './nodes/rand/bluedither.wgsl.js';
+import { GLTFShadingModel } from './shadingModels/GLTFShadingModel.js';
+import { expandByNearPlane } from './shims/nearPlaneBounds.js';
+import { TRANSMISSIVE_BACKGROUND_OVERLAY, RANDOM_SOBOL } from './constants.js';
+import { createOutputTarget } from './compute/targets.js';
 /** @import { Camera, Scene, Texture, WebGPURenderer } from 'three/webgpu' */
 /** @import { AtlasTexture } from './AtlasTexture.js' */
 /** @import { OIDNDenoiser } from './denoise/OIDNDenoiser.js' */
 /** @import { FSRUpscaler } from './upscale/FSRUpscaler.js' */
-/** @import { PathtracingMaterial } from './materials/PathtracingMaterial.js' */
+/** @import { ShadingModel } from './shadingModels/ShadingModel.js' */
 
 /**
  * @typedef {Object} SampleCounts
  * @property {number} min - Lowest sample count of any pixel.
  * @property {number} max - Highest sample count of any pixel.
  * @property {number} avg - Mean sample count across the image.
- * @property {number} samplesPerSecond - Mean samples accumulated per second since the last reset.
+ * @property {number} finished - Share of the pixels done sampling, at `maxSamples`.
+ * @property {number} samplesPerSecond - Mean samples accumulated per second of render time since the last reset.
+ * @property {number} renderTime - Milliseconds spent rendering samples since the last reset.
+ * @property {number} elapsedTime - Milliseconds since rendering started after the last reset, including pauses but
+ *   not the time the page is hidden.
  */
 
 const _resolution = new Vector2();
 const _color = new Color();
+const _originBounds = /* @__PURE__ */ new Box3();
+const _originToWorld = /* @__PURE__ */ new Matrix4();
+const _rotationMatrix = /* @__PURE__ */ new Matrix4();
+const _outputRegion = /* @__PURE__ */ new Box3();
+const _drawingBufferSize = /* @__PURE__ */ new Vector2();
 
 // milliseconds between sample count readbacks while waiting for the render to complete
 const COMPLETE_CHECK_INTERVAL = 250;
@@ -48,52 +62,64 @@ const BUDGET_CHANGE_THRESHOLD = 1.15;
 const BUDGET_MAX_STEP = 2;
 const MIN_FRAME_BUDGET = 4096;
 
-// how much the adaptive preview scale must change before it's resized
-const LOW_RES_SCALE_CHANGE = 0.05;
-
 // the options the mesh geometry bvhs are built with and how many workers build them at once
 const MESH_BVH_OPTIONS = { strategy: SAH, targetLeafSize: 5 };
 const MAX_BVH_WORKERS = 4;
 
-// Builds a geometry's BVH in a worker without giving up its buffers. The workers transfer the position and
-// index buffers, which neuters them for every other array viewing them, such as the attributes of other
-// meshes in a glTF. So the worker gets copies, the original arrays are restored, and the reordered index
-// is written back into the original. Shared array buffers aren't transferred, so they're sent as is.
-// TODO: this is imperfect, and depends on how the worker transfers. Remove once three-mesh-bvh's worker
-// has an option not to transfer
-async function generateBVHInWorker( worker, geometry, options ) {
+// the stages before a scene renders, in order
+const STAGE_BUILDING = 0;
+const STAGE_COMPILING = 1;
+const STAGE_RENDERING = 2;
 
-	const getCopy = array => {
+// Returns the BVHs to build for the scene's meshes, keyed by the geometry. The geometries of a BatchedMesh are built
+// separately, since a single BVH would mix their triangles, and are keyed by their geometry info.
+function getMissingBVHs( scene ) {
 
-		const isShared = typeof SharedArrayBuffer !== 'undefined' && array.buffer instanceof SharedArrayBuffer;
-		return isShared ? array : array.slice();
+	const result = new Map();
+	scene.traverse( child => {
 
-	};
+		const { geometry } = child;
+		if ( child.isBatchedMesh ) {
 
-	const { position } = geometry.attributes;
-	const { index } = geometry;
-	const positionArray = position.array;
-	const indexArray = index ? index.array : null;
+			child._geometryInfo.forEach( ( info, geometryId ) => {
 
-	position.array = getCopy( positionArray );
-	if ( index ) {
+				if ( info.active && ! child.boundsTrees?.[ geometryId ] ) {
 
-		index.array = getCopy( indexArray );
+					const range = child.getGeometryRangeAt( geometryId );
+					result.set( info, {
+						geometry,
+						options: { ...MESH_BVH_OPTIONS, range },
+						triangles: range.count / 3,
+						setBVH: bvh => {
 
-	}
+							child.boundsTrees = child.boundsTrees || [];
+							child.boundsTrees[ geometryId ] = bvh;
 
-	const bvh = await worker.generate( geometry, options );
+						},
+					} );
 
-	position.array = positionArray;
-	if ( index ) {
+				}
 
-		indexArray.set( index.array );
-		index.array = indexArray;
-		index.needsUpdate = true;
+			} );
 
-	}
+		} else if ( child.isMesh && ! child.isSkinnedMesh && ! geometry.boundsTree ) {
 
-	return bvh;
+			result.set( geometry, {
+				geometry,
+				options: MESH_BVH_OPTIONS,
+				triangles: ( geometry.index ? geometry.index.count : geometry.attributes.position.count ) / 3,
+				setBVH: bvh => {
+
+					geometry.boundsTree = bvh;
+
+				},
+			} );
+
+		}
+
+	} );
+
+	return result;
 
 }
 
@@ -106,7 +132,9 @@ class TextureCache {
 		this.texture = null;
 		this.hash = null;
 
-		const colorTex = new DataTexture( new Uint8Array( [ 255, 255, 255, 255 ] ), 1, 1 );
+		// half float, since 8 bit linear data truncates dark colors (0x080808 becomes black)
+		const colorTex = new DataTexture( toHalfFloatArray( [ 1, 1, 1, 1 ] ), 1, 1 );
+		colorTex.type = HalfFloatType;
 		colorTex.minFilter = LinearFilter;
 		colorTex.magFilter = LinearFilter;
 		this.colorTex = colorTex;
@@ -131,10 +159,7 @@ class TextureCache {
 			const clearAlpha = renderer.getClearAlpha();
 			renderer.getClearColor( _color );
 
-			colorTex.image.data[ 0 ] = _color.r * 255;
-			colorTex.image.data[ 1 ] = _color.g * 255;
-			colorTex.image.data[ 2 ] = _color.b * 255;
-			colorTex.image.data[ 3 ] = clearAlpha * 255;
+			colorTex.image.data.set( toHalfFloatArray( [ _color.r, _color.g, _color.b, clearAlpha ] ) );
 
 			value = colorTex;
 			hash = colorTex.image.data.join();
@@ -142,10 +167,7 @@ class TextureCache {
 
 		} else if ( value.isColor ) {
 
-			colorTex.image.data[ 0 ] = value.r * 255;
-			colorTex.image.data[ 1 ] = value.g * 255;
-			colorTex.image.data[ 2 ] = value.b * 255;
-			colorTex.image.data[ 3 ] = 255;
+			colorTex.image.data.set( toHalfFloatArray( [ value.r, value.g, value.b, 1 ] ) );
 
 			value = colorTex;
 			hash = colorTex.image.data.join();
@@ -155,6 +177,24 @@ class TextureCache {
 
 			hash = null;
 			value = new CubeToEquirectGenerator( renderer ).generate( value );
+
+		} else if ( value.isRenderTargetTexture ) {
+
+			// rendering to a render target changes neither its uuid nor its version, so its contents are copied on
+			// every update, which also keeps them from changing under the render
+			hash = null;
+
+			// "dataReady" set to false allocates the texture on the GPU without uploading any data, since it has none
+			const { width, height } = value.image;
+			const copy = new DataTexture( null, width, height, RGBAFormat, value.type );
+			copy.colorSpace = value.colorSpace;
+			copy.minFilter = LinearFilter;
+			copy.magFilter = LinearFilter;
+			copy.source.dataReady = false;
+			copy.needsUpdate = true;
+
+			renderer.copyTextureToTexture( value, copy );
+			value = copy;
 
 		} else {
 
@@ -173,28 +213,21 @@ class TextureCache {
 
 		}
 
-		if ( hash === null ) {
+		// a texture swapped in is always the cache's own, never the scene's
+		const needsUpdate = hash === null || hash !== this.hash;
+		if ( needsUpdate ) {
+
+			// an equirect map wraps around horizontally and is clamped at the poles
+			value.wrapS = RepeatWrapping;
+			value.wrapT = ClampToEdgeWrapping;
 
 			this.texture?.dispose();
-
 			this.texture = value;
-			this.hash = null;
-			return true;
-
-		} else {
-
-			const needsUpdate = hash !== this.hash;
-			if ( needsUpdate ) {
-
-				this.texture?.dispose();
-				this.texture = value;
-				this.hash = hash;
-
-			}
-
-			return needsUpdate;
+			this.hash = hash;
 
 		}
+
+		return needsUpdate;
 
 	}
 
@@ -209,12 +242,45 @@ class TextureCache {
  */
 
 /**
+ * Fired as the render advances. `progress` is the fraction of the stage done, or null when unknown.
+ * "rendering" also gives the sample counts as `samples`, reported a few times a second.
+ * @event WebGPUPathTracer#progress
+ * @property {'building'|'compiling'|'rendering'|'denoising'} stage
+ * @property {number|null} progress
+ * @property {SampleCounts} [samples]
+ */
+
+/**
  * Progressive path tracer running on WebGPU. Call {@link WebGPUPathTracer#setScene} once,
  * then {@link WebGPUPathTracer#renderSample} every frame to accumulate samples into the canvas.
  *
  * The scene is captured when `setScene` is called, so changes to geometry, materials, lights, or
  * the environment afterward require the matching `update*` function. Any change that invalidates
  * the accumulated image restarts it.
+ *
+ * @note Node materials' TSL graphs are path traced, with these limitations:
+ * - `thicknessNode`, `attenuationDistanceNode`, `attenuationColorNode`, `retroreflectivityNode`, `positionNode`,
+ *   `vertexNode`, `fragmentNode`, `outputNode`, `maskNode`, `alphaTestNode`, `aoNode`, `lightsNode`, `envNode` and
+ *   the shadow nodes are ignored.
+ * - `opacityNode`, the alpha of `colorNode` and `Discard` don't affect shadows, which use the material's own opacity,
+ *   so lighting through them is incorrect.
+ * - Emissive graphs aren't sampled as lights, so they converge slower than emissive materials.
+ * - Transmission graphs don't make a material a volume.
+ * - Screen space derivatives are zero, so nodes relying on them, like `mx_heighttonormal`, add no relief.
+ * - Custom attributes, uv channels past `uv1`, per instance data like `instanceIndex`, and vertex stage values aren't
+ *   available, and custom nodes reading the rendered object while building fail.
+ * - Texture bias, gradients and explicit levels are ignored. 3D, cube and array textures count against the kernels'
+ *   texture bindings.
+ * - Every unique graph is compiled into the kernels, so scenes with many graphs take longer to compile.
+ *
+ * @note These fields on three.js objects are read in addition to their own:
+ * - `Object3D.visibleToShadowRays`: set to false so the object casts no shadows from sampled lights.
+ * - `Material.matte`: renders the object transparent against the rest of the scene, for compositing.
+ * - `MeshPhysicalMaterial.scatterStrength`, `multiscatterColor` and `scatterAnisotropy`: volume scattering inside
+ *   transmissive materials, following the proposed "KHR_materials_scatter" glTF extension.
+ * - `Light.visibleToCameraRays`: whether camera rays see the light's surface.
+ * - `SpotLight.radius`: the size of the light, for soft shadows.
+ * - `RectAreaLight.isCircular`: makes the light a disk inscribed in its rectangle.
  */
 export class WebGPUPathTracer extends EventDispatcher {
 
@@ -238,7 +304,7 @@ export class WebGPUPathTracer extends EventDispatcher {
 	}
 
 	/**
-	 * Number of path slots dispatched per {@link WebGPUPathTracer#renderSample} call,
+	 * Number of path steps dispatched per {@link WebGPUPathTracer#renderSample} call,
 	 * independent of resolution. Raising it trades frame rate for convergence speed.
 	 * @type {number}
 	 * @default 250000
@@ -291,7 +357,6 @@ export class WebGPUPathTracer extends EventDispatcher {
 	 * separately from {@link WebGPUPathTracer#maxBounces}. Paths that reach it end, darkening dense volumes.
 	 * @type {number}
 	 * @default 256
-	 * @note Only the megakernel renders scattering volumes.
 	 */
 	get maxSubsurfaceBounces() {
 
@@ -302,6 +367,26 @@ export class WebGPUPathTracer extends EventDispatcher {
 	set maxSubsurfaceBounces( v ) {
 
 		this._pathTracer.maxSubsurfaceBounces = v;
+		this.reset();
+
+	}
+
+	/**
+	 * Maximum number of times a path continues after scattering in fog. Light is still sampled at the
+	 * scatter that reaches it, so 0 renders single scattering, as Cycles' volume bounces do. Fog scatters
+	 * also count toward {@link WebGPUPathTracer#maxBounces}.
+	 * @type {number}
+	 * @default 0
+	 */
+	get maxFogBounces() {
+
+		return this._pathTracer.maxFogBounces;
+
+	}
+
+	set maxFogBounces( v ) {
+
+		this._pathTracer.maxFogBounces = v;
 		this.reset();
 
 	}
@@ -324,8 +409,9 @@ export class WebGPUPathTracer extends EventDispatcher {
 		this._pathTracer.maxSamples = v;
 
 		// the settle point moved, so a finished pass may need to run again against a longer
-		// render. The accumulated samples are still valid
+		// render. The accumulated samples are still valid, but the pixels finished need measuring again
 		this._denoiser?.reset();
+		this._lastSampleCounts.finished = 0;
 
 	}
 
@@ -336,19 +422,15 @@ export class WebGPUPathTracer extends EventDispatcher {
 	 */
 	get complete() {
 
-		const maxSamples = this.maxSamples;
 		const denoiser = this._denoiser;
-
-		// "min" so every pixel has stopped, not just the average
-		return maxSamples > 0 && this._lastSampleCounts.min >= maxSamples && ( ! denoiser || denoiser.complete );
+		return this._lastSampleCounts.finished >= 1 && ( ! denoiser || denoiser.complete );
 
 	}
 
 	/**
-	 * Measures the per pixel sample counts. Use `min` for convergence checks and `avg` to display.
+	 * Measures the per pixel sample counts. Use `finished` for convergence checks and `avg` to display.
 	 * @returns {Promise<SampleCounts>}
-	 * @note The wavefront backend reduces the counts on the GPU and reads them back, so only call
-	 *   this when the numbers are needed.
+	 * @note The counts are reduced on the GPU and read back, so only call this when the numbers are needed.
 	 */
 	async getSampleCountsAsync() {
 
@@ -361,10 +443,12 @@ export class WebGPUPathTracer extends EventDispatcher {
 		counts.min = measured.min;
 		counts.max = measured.max;
 		counts.avg = measured.avg;
+		counts.finished = measured.finished;
 
-		// averaged over the whole render, and idle time counts against it
-		const elapsed = this.getRenderTime() / 1000;
-		counts.samplesPerSecond = elapsed > 0 ? counts.avg / elapsed : 0;
+		// averaged over the time spent rendering
+		counts.renderTime = this.getRenderTime();
+		counts.elapsedTime = Math.max( this._resetTime, 0 );
+		counts.samplesPerSecond = counts.renderTime > 0 ? 1000 * counts.avg / counts.renderTime : 0;
 
 		return { ...counts };
 
@@ -389,6 +473,7 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 			this._transmissiveBackground = v;
 			this._pathTracer.setTransmissiveBackground( v );
+			this.reset();
 
 		}
 
@@ -490,17 +575,6 @@ export class WebGPUPathTracer extends EventDispatcher {
 	}
 
 	/**
-	 * The render target the accumulated samples are written into.
-	 * @type {Texture|null}
-	 * @readonly
-	 */
-	get target() {
-
-		return this._pathTracer.outputTarget ?? null;
-
-	}
-
-	/**
 	 * Progress of the fade from the low resolution preview to the full render, from 0 to 1.
 	 * @type {number}
 	 * @readonly
@@ -553,7 +627,7 @@ export class WebGPUPathTracer extends EventDispatcher {
 	 */
 	get textureAtlas() {
 
-		return this._bvhData.textureAtlas;
+		return this._shadingModel.textureAtlas;
 
 	}
 
@@ -573,20 +647,18 @@ export class WebGPUPathTracer extends EventDispatcher {
 		this._pathTracer.maxSamples = maxSamples;
 		this._timingCount = 0;
 		this._pathTracer.setBVHData( this._bvhData );
-		this._pathTracer.setMaterial( this.material );
-		this._pathTracer.setRandom( this.random );
+		this._pathTracer.setLightsInfo( this._lightsInfo );
+		this._pathTracer.setBackgroundInfo( this._backgroundInfo );
+		this._pathTracer.setShadingModel( this._shadingModel );
+		this._pathTracer.setCameraUniforms( this._cameraUniforms );
+		this._pathTracer.setRandom( this._random );
 		this._pathTracer.setMultipleImportanceSampling( this.multipleImportanceSampling );
 		this._pathTracer.setTransmissiveBackground( this._transmissiveBackground );
 		this._pathTracer.setFilterGlossy( this._filterGlossyFactor );
 		this._pathTracer.setClamping( this._clampDirect, this._clampIndirect );
 		this._pathTracer.setAccumulateAux( Boolean( this._denoiser && this._denoiser.useAuxiliaryBuffers ) );
 		this.setCamera( this.camera );
-
-		// the new tracer has default environment and background maps so apply the cached scene textures
-		this._pathTracer.setEnvironment( this._environmentCache.texture );
-		this._pathTracer.setBackground( this._backgroundCache.texture );
-		this.updateEnvironment();
-		this.updateLights();
+		this.reset();
 
 	}
 
@@ -601,38 +673,92 @@ export class WebGPUPathTracer extends EventDispatcher {
 		this._renderer = renderer;
 		this._timer = new Timer();
 
+		// leaves out the time the page spends hidden
+		if ( typeof document !== 'undefined' ) {
+
+			this._timer.connect( document );
+
+		}
+
 		this._environmentCache = new TextureCache( renderer, 'environment' );
 		this._backgroundCache = new TextureCache( renderer, 'background' );
 
 		this._resetTime = - 1;
 		this._fadeState = 0;
-		this._lastSampleCounts = { min: 0, max: 0, avg: 0, samplesPerSecond: 0 };
+		this._lastSampleCounts = { min: 0, max: 0, avg: 0, finished: 0, samplesPerSecond: 0, renderTime: 0, elapsedTime: 0 };
 		this._size = new Vector2();
+
+		// the time spent rendering, and a watchdog that notices when the app stops calling "renderSample"
+		this._renderTime = 0;
+		this._renderedLastCall = false;
+		this._renderWatchdog = new FrameWatchdog( () => {
+
+			// count the last sample up to the frame it would have been followed by another call
+			this._timer.update();
+			if ( this._renderedLastCall ) {
+
+				this._renderTime += 1000 * this._timer.getDelta();
+
+			}
+
+			this._renderedLastCall = false;
+
+		} );
+
 		this._blitQuad = new FullScreenQuad( new RenderToScreenNodeMaterial() );
 
 		// adaptive frame budget and preview state
 		this._timingCount = 0;
 		this._frameTimeTotal = 0;
 		this._frameTimeCount = 0;
-		this._lowResPixelTime = 0;
-		this._lowResScale = 0;
 		this._warnedTimestamps = false;
 
-		// avoid mipmap gen on copy, not always supported with float type
-		this._lowResTarget = new StorageTexture( 1, 1 );
-		this._lowResTarget.type = FloatType;
-		this._lowResTarget.generateMipmaps = false;
+		// the budget from before the first pixels finished, restored on reset. The last few pixels render
+		// quickly and inflate the budget
+		this._fullFrameBudget = null;
+
+		// a copy of the last low res preview, laid out like the output target
+		this._lowResTarget = createOutputTarget( 'Low Res Preview' );
+
+		// the lights, environment and background, which the backends sample
+		this._lightsInfo = new LightsInfoNode();
+		this._backgroundInfo = new EquirectBackgroundInfo();
+
+		// the camera uniforms the material graphs read
+		this._cameraUniforms = {
+			viewMatrix: uniform( new Matrix4() ),
+			worldMatrix: uniform( new Matrix4() ),
+			normalMatrix: uniform( new Matrix3() ),
+			position: uniform( new Vector3() ),
+			projectionMatrix: uniform( new Matrix4() ),
+			projectionMatrixInverse: uniform( new Matrix4() ),
+			near: uniform( 0 ),
+			far: uniform( 0 ),
+		};
 
 		this._pathTracer = new WaveFrontPathTracer( renderer );
+		this._pathTracer.setLightsInfo( this._lightsInfo );
+		this._pathTracer.setBackgroundInfo( this._backgroundInfo );
+		this._pathTracer.setCameraUniforms( this._cameraUniforms );
 
 		// optional post passes, attached with "setDenoiser" / "setUpscaler"
 		this._denoiser = null;
 		this._upscaler = null;
 
+		// the RGBA input of the denoiser and upscaler
+		this._inputTarget = null;
+
+		// the attached denoiser's progress events are forwarded
+		this._onDenoiserProgress = e => this.dispatchEvent( { type: 'progress', stage: 'denoising', progress: e.progress } );
+
+		// the current stage, building until the first scene is set. Only the latest "setScene" call sets its scene
+		this._stage = STAGE_BUILDING;
+		this._sceneAbortController = new AbortController();
+
 		// options
 
 		/**
-		 * Samples every pixel must reach before the full resolution render is faded in.
+		 * Average samples per pixel the full resolution render must reach before it is faded in.
 		 * @type {number}
 		 * @default 1
 		 */
@@ -641,40 +767,24 @@ export class WebGPUPathTracer extends EventDispatcher {
 		/**
 		 * Milliseconds to show the low resolution preview for after a reset.
 		 * @type {number}
-		 * @default 500
+		 * @default 16
 		 */
-		this.renderDelay = 500;
+		this.renderDelay = 16;
 
 		/**
 		 * Milliseconds taken to cross fade from the preview to the full render.
 		 * @type {number}
-		 * @default 500
+		 * @default 250
 		 */
-		this.fadeDuration = 500;
+		this.fadeDuration = 250;
 
 		/**
-		 * Whether to render a low resolution preview while the camera is moving.
+		 * Whether to render a low resolution preview while the camera is moving, sized to the pixels a frame of
+		 * {@link WebGPUPathTracer#frameBudget} can render.
 		 * @type {boolean}
 		 * @default true
 		 */
 		this.dynamicLowRes = true;
-
-		/**
-		 * Resolution of the low resolution preview, as a fraction of the render size. The minimum when
-		 * {@link WebGPUPathTracer#adaptiveDynamicRes} is set. The preview never has more pixels than
-		 * {@link WebGPUPathTracer#frameBudget}.
-		 * @type {number}
-		 * @default 0.1
-		 */
-		this.lowResScale = 0.1;
-
-		/**
-		 * Whether the low resolution preview is sized to take {@link WebGPUPathTracer#targetFrameTime} per
-		 * frame. Requires a renderer created with `trackTimestamp: true`.
-		 * @type {boolean}
-		 * @default true
-		 */
-		this.adaptiveDynamicRes = true;
 
 		/**
 		 * Whether {@link WebGPUPathTracer#frameBudget} is adjusted to keep each
@@ -686,8 +796,7 @@ export class WebGPUPathTracer extends EventDispatcher {
 		this.adaptiveFrameBudget = true;
 
 		/**
-		 * GPU time in milliseconds per frame targeted by {@link WebGPUPathTracer#adaptiveFrameBudget} and
-		 * {@link WebGPUPathTracer#adaptiveDynamicRes}.
+		 * GPU time in milliseconds per frame targeted by {@link WebGPUPathTracer#adaptiveFrameBudget}.
 		 * @type {number}
 		 * @default 16
 		 */
@@ -702,6 +811,15 @@ export class WebGPUPathTracer extends EventDispatcher {
 		this.renderScale = 1;
 
 		/**
+		 * Whether the render is interpolated when drawn to a canvas of a different size, such as with a
+		 * {@link WebGPUPathTracer#renderScale} below one or during the low resolution preview. Set to `false` to show
+		 * each rendered pixel as is. Not used by an upscaler.
+		 * @type {boolean}
+		 * @default true
+		 */
+		this.interpolateDisplay = true;
+
+		/**
 		 * Whether to track the canvas size automatically. Set to `false` to drive the render
 		 * size with {@link WebGPUPathTracer#setSize}.
 		 * @type {boolean}
@@ -712,19 +830,11 @@ export class WebGPUPathTracer extends EventDispatcher {
 		/**
 		 * Whether {@link WebGPUPathTracer#renderSample} draws the result to the current render
 		 * target, the canvas by default. Set to `false` to only accumulate, as when baking to a
-		 * texture read through {@link WebGPUPathTracer#target}.
+		 * texture written with {@link WebGPUPathTracer#renderTo}.
 		 * @type {boolean}
 		 * @default true
 		 */
 		this.renderToCanvas = true;
-
-		/**
-		 * Whether to compile the kernels asynchronously so a compile doesn't stall the page. Nothing
-		 * new renders while {@link WebGPUPathTracer#compiling} is true. Requires three.js r186.
-		 * @type {boolean}
-		 * @default false
-		 */
-		this.asyncCompile = false;
 
 		/**
 		 * Whether to generate the attributes in {@link WebGPUPathTracer#commonAttributes} on
@@ -767,19 +877,19 @@ export class WebGPUPathTracer extends EventDispatcher {
 		 * @type {Object}
 		 * @private
 		 */
-		this.random = RANDOM_BLUE_DITHER;
+		this._random = RANDOM_SOBOL;
 
 		/**
-		 * Material model the kernels evaluate surfaces with.
-		 * @type {PathtracingMaterial}
+		 * Shading model the kernels evaluate surfaces with.
+		 * @type {ShadingModel}
 		 * @private
 		 */
-		this.material = new GltfCompliantMaterial();
+		this._shadingModel = new GLTFShadingModel();
 
 		// default camera ray generation ( perspective / orthographic ), assigned onto each bvh compute
-		// data's fns so the kernels can proxy it. The uniform is the inverse view-projection
-		// ( world * inverseProjection ), premultiplied on the CPU so no matrix multiply runs per ray.
-		this._invViewProjectionMatrix = uniform( new Matrix4() );
+		// data's fns so the kernels can proxy it
+		this._cameraWorldMatrix = uniform( new Matrix4() );
+		this._cameraProjectionInverse = uniform( new Matrix4() );
 		this._cameraRayFnHandle = null;
 		this._BVHWorker = null;
 
@@ -787,10 +897,15 @@ export class WebGPUPathTracer extends EventDispatcher {
 		this._lastCompleteCheck = 0;
 		this._wasComplete = false;
 
-		// initialize the scene so it doesn't fail
-		this.setMaterial( this.material );
-		this.setRandom( this.random );
-		this.setScene( new Scene(), new PerspectiveCamera() );
+		this.setShadingModel( this._shadingModel );
+		this.setRandom( this._random );
+
+		// an empty scene and a basic camera until "setScene" resolves, which nothing renders before
+		this.scene = new Scene();
+		this._bvhData = new PathtracerBVHComputeData( this.scene, this._shadingModel );
+		this._bvhData.update();
+		this._pathTracer.setBVHData( this._bvhData );
+		this.setCamera( new PerspectiveCamera() );
 
 	}
 
@@ -817,15 +932,18 @@ export class WebGPUPathTracer extends EventDispatcher {
 		// a detached instance stops receiving resets, so clear it rather than let it hold a
 		// result from a camera position that has since moved
 		this._denoiser?.reset();
+		this._denoiser?.removeEventListener( 'progress', this._onDenoiserProgress );
 		this._denoiser = denoiser;
 
 		if ( denoiser ) {
 
 			denoiser.init( this._renderer );
+			denoiser.addEventListener( 'progress', this._onDenoiserProgress );
 
 		}
 
 		this._pathTracer.setAccumulateAux( Boolean( denoiser && denoiser.useAuxiliaryBuffers ) );
+		this._updateInputTarget();
 		this.reset();
 
 	}
@@ -846,22 +964,178 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		}
 
+		this._updateInputTarget();
+
+	}
+
+	// allocated only while a denoiser or upscaler is attached
+	_updateInputTarget() {
+
+		const needed = Boolean( this._denoiser || this._upscaler );
+		if ( needed && ! this._inputTarget ) {
+
+			this._inputTarget = new RenderTarget( 1, 1, { type: HalfFloatType, depthBuffer: false } );
+
+		} else if ( ! needed && this._inputTarget ) {
+
+			this._inputTarget.dispose();
+			this._inputTarget = null;
+
+		}
+
+	}
+
+	// upscales the denoised result when available
+	_upscale( width, height ) {
+
+		const texture = this._denoiser?.texture ?? this._renderInput();
+		this._upscaler.upscale( texture, this.camera, width, height );
+
+	}
+
+	// fills the denoiser and upscaler input
+	_renderInput() {
+
+		this.renderTo( this._inputTarget, { output: 'accumulated' } );
+		return this._inputTarget.texture;
+
 	}
 
 	/**
 	 * Captures the scene and camera and builds the acceleration structures the kernels trace
-	 * against. Call this once, then use the `update*` functions for later changes.
+	 * against. Call this once, then use the `update*` functions for later changes. Rendering pauses
+	 * on the last frame until the scene is ready.
 	 *
 	 * @param {Scene} scene
 	 * @param {Camera} camera
-	 * @note Geometry BVHs are built synchronously, so this blocks for large scenes.
+	 * @returns {Promise<void>} Resolves once the scene renders. A later call replaces a scene still being set.
+	 * @note Missing geometry BVHs are built in the workers set with {@link WebGPUPathTracer#setBVHWorker}, or else on
+	 *   the main thread, which blocks for large scenes. Skinned mesh BVHs are always built on the main thread.
 	 */
-	setScene( scene, camera ) {
+	async setScene( scene, camera ) {
+
+		// replace a scene still being set. The BVHs already built for it are kept on their geometry
+		this._sceneAbortController.abort();
+		this._sceneAbortController = new AbortController();
+
+		const { signal } = this._sceneAbortController;
+
+		// stop rendering the previous scene while the next one builds, keeping the last frame. The denoiser runs
+		// its tiles on its own schedule, so it's reset separately
+		this._setStage( STAGE_BUILDING );
+		this._denoiser?.reset();
+
+		try {
+
+			const missingBVHs = getMissingBVHs( scene );
+			if ( this._BVHWorker && missingBVHs.size > 0 ) {
+
+				await this._buildBVHsInWorkers( missingBVHs, signal );
+				if ( signal.aborted ) {
+
+					return;
+
+				}
+
+			} else {
+
+				missingBVHs.forEach( ( { geometry, options, setBVH } ) => {
+
+					setBVH( new MeshBVH( geometry, options ) );
+
+				} );
+
+			}
+
+			await this._setBuiltScene( scene, camera, signal );
+
+		} catch ( error ) {
+
+			// render the previous scene again, whose materials may have been replaced
+			if ( ! signal.aborted ) {
+
+				this._setStage( STAGE_COMPILING );
+				this.updateMaterials();
+
+			}
+
+			throw error;
+
+		}
+
+	}
+
+	/**
+	 * Sets the worker class {@link WebGPUPathTracer#setScene} builds the mesh geometry BVHs with, such as
+	 * `GenerateMeshBVHWorker` from three-mesh-bvh, so the page is not blocked. Several are created and
+	 * disposed per call so geometries build in parallel. They're built on the main thread without one.
+	 *
+	 * @param {Function|null} WorkerConstructor
+	 */
+	setBVHWorker( WorkerConstructor ) {
+
+		this._BVHWorker = WorkerConstructor;
+
+	}
+
+	// builds the BVHs from "getMissingBVHs" in workers, resolving early when aborted
+	async _buildBVHsInWorkers( missingBVHs, signal ) {
+
+		// each worker runs one job at a time so they pull from a shared queue
+		const queue = [ ...missingBVHs.values() ];
+		const workers = [];
+		for ( let i = 0, l = Math.min( MAX_BVH_WORKERS, queue.length ); i < l; i ++ ) {
+
+			workers.push( new this._BVHWorker() );
+
+		}
+
+		// build progress, weighted by triangle count
+		const totalTriangles = queue.reduce( ( sum, job ) => sum + job.triangles, 0 );
+		let builtTriangles = 0;
+
+		const build = async worker => {
+
+			while ( queue.length > 0 ) {
+
+				const { geometry, options, triangles, setBVH } = queue.shift();
+				let reported = 0;
+				const onProgress = progress => {
+
+					builtTriangles += ( progress - reported ) * triangles;
+					reported = progress;
+					this.dispatchEvent( { type: 'progress', stage: 'building', progress: builtTriangles / totalTriangles } );
+
+				};
+
+				setBVH( await worker.generate( geometry, { ...options, onProgress } ) );
+				onProgress( 1 );
+
+			}
+
+		};
+
+		// TODO: a disposed worker's build never settles. Remove this once fixed in three-mesh-bvh#1026
+		const aborted = new Promise( resolve => signal.addEventListener( 'abort', resolve ) );
+		try {
+
+			await Promise.race( [ aborted, Promise.all( workers.map( build ) ) ] );
+
+		} finally {
+
+			queue.length = 0;
+			workers.forEach( worker => worker.dispose() );
+
+		}
+
+	}
+
+	// sets the scene once its geometry BVHs are built, unless aborted
+	async _setBuiltScene( scene, camera, signal ) {
 
 		scene.updateMatrixWorld( true );
 		camera.updateMatrixWorld();
 
-		// Build BVH for each mesh geometry
 		scene.traverse( child => {
 
 			if ( this.generateMissingAttributes && child.geometry?.isBufferGeometry ) {
@@ -890,33 +1164,39 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 				child.boundsTree.getBoundingBox( child.boundingBox );
 
-			} else if ( child.isMesh ) {
-
-				if ( ! child.geometry.boundsTree ) {
-
-					child.geometry.boundsTree = new MeshBVH( child.geometry, MESH_BVH_OPTIONS );
-
-				}
-
 			}
 
 		} );
 
 		// Build TLAS and compute functions
-		const bvhData = new PathtracerBVHComputeData( scene );
-		bvhData.update();
-		bvhData.textureAtlas.setTextures( this._renderer, bvhData.textures );
+		const { _shadingModel: shadingModel } = this;
+		const bvhData = new PathtracerBVHComputeData( scene, shadingModel );
+		await bvhData.update();
+
+		if ( signal.aborted ) {
+
+			bvhData.dispose();
+			return;
+
+		}
+
+		// the materials are read once the scene is built, since "updateMaterials" calls made while building still
+		// apply to the previous scene
+		shadingModel.updateMaterials( scene, this._renderer );
+		bvhData.updateMaterialIndices();
+
+		this._setStage( STAGE_COMPILING );
 
 		if ( this._bvhData ) {
 
 			this._bvhData.dispose();
-			this._bvhData.textureAtlas.dispose();
 
 		}
 
 		this.scene = scene;
 		this._bvhData = bvhData;
 		this._pathTracer.setBVHData( bvhData );
+		this._updateEmissiveTriangles();
 		this.setCamera( camera );
 		this.updateEnvironment();
 		this.updateLights();
@@ -924,100 +1204,37 @@ export class WebGPUPathTracer extends EventDispatcher {
 	}
 
 	/**
-	 * Sets the worker class {@link WebGPUPathTracer#setSceneAsync} builds the mesh geometry BVHs
-	 * with, such as `GenerateMeshBVHWorker` from three-mesh-bvh. Several are created and disposed
-	 * per call so geometries build in parallel.
-	 *
-	 * @param {Function} WorkerConstructor
-	 */
-	setBVHWorker( WorkerConstructor ) {
-
-		this._BVHWorker = WorkerConstructor;
-
-	}
-
-	/**
-	 * Like {@link WebGPUPathTracer#setScene} but builds the mesh geometry BVHs in the workers set
-	 * with {@link WebGPUPathTracer#setBVHWorker} so the page is not blocked. Skinned meshes are
-	 * still built synchronously.
-	 *
-	 * @param {Scene} scene
-	 * @param {Camera} camera
-	 * @returns {Promise<void>}
-	 */
-	async setSceneAsync( scene, camera ) {
-
-		const WorkerConstructor = this._BVHWorker;
-		if ( ! WorkerConstructor ) {
-
-			throw new Error( 'WebGPUPathTracer: "setBVHWorker" must be called before "setSceneAsync" can be called.' );
-
-		}
-
-		const geometries = new Set();
-		scene.traverse( child => {
-
-			if ( child.isMesh && ! child.isSkinnedMesh && ! child.geometry.boundsTree ) {
-
-				geometries.add( child.geometry );
-
-			}
-
-		} );
-
-		// each worker runs one job at a time so they pull from a shared queue
-		const queue = Array.from( geometries );
-		const workers = [];
-		for ( let i = 0, l = Math.min( MAX_BVH_WORKERS, queue.length ); i < l; i ++ ) {
-
-			workers.push( new WorkerConstructor() );
-
-		}
-
-		try {
-
-			await Promise.all( workers.map( async worker => {
-
-				while ( queue.length > 0 ) {
-
-					const geometry = queue.shift();
-					geometry.boundsTree = await generateBVHInWorker( worker, geometry, MESH_BVH_OPTIONS );
-
-				}
-
-			} ) );
-
-		} finally {
-
-			workers.forEach( worker => worker.dispose() );
-
-		}
-
-		this.setScene( scene, camera );
-
-	}
-
-	/**
-	 * @returns {PathtracingMaterial}
+	 * @returns {ShadingModel}
 	 * @private
 	 */
-	// TODO: consider renaming these functions or removing them
-	getMaterial() {
+	getShadingModel() {
 
-		return this.material;
+		return this._shadingModel;
 
 	}
 
 	/**
-	 * Replaces the material model and recompiles the kernels.
+	 * Replaces the shading model and recompiles the kernels.
 	 *
-	 * @param {PathtracingMaterial} material
+	 * @param {ShadingModel} shadingModel
 	 * @private
 	 */
-	setMaterial( material ) {
+	setShadingModel( shadingModel ) {
 
-		this.material = material;
-		this._pathTracer.setMaterial( material );
+		this._shadingModel = shadingModel;
+		shadingModel.updateFunctions();
+
+		// the shading model writes the materials, so rewrite them in its struct
+		const { _bvhData, _renderer, scene } = this;
+		if ( _bvhData ) {
+
+			shadingModel.updateMaterials( scene, _renderer );
+			_bvhData.setShadingModel( shadingModel );
+			this._updateEmissiveTriangles();
+
+		}
+
+		this._pathTracer.setShadingModel( shadingModel );
 		this.reset();
 
 	}
@@ -1029,7 +1246,7 @@ export class WebGPUPathTracer extends EventDispatcher {
 	 */
 	setRandom( random ) {
 
-		this.random = random;
+		this._random = random;
 		this._pathTracer.setRandom( random );
 		this.reset();
 
@@ -1037,7 +1254,11 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 	/**
 	 * Replaces the camera the rays are generated from. Cameras with a `getCameraRayFn`, such as
-	 * `PhysicalCamera` and `EquirectCamera`, provide their own ray generation.
+	 * `PhysicalCamera` and `EquirectCamera`, provide their own ray generation, and optionally
+	 * `getRayOriginBounds( box, boundsToWorld )`, the bounds of where their rays start in camera space.
+	 * Its WGSL `getCameraRay( pixel: vec2u, sample: vec2f, resolution: vec2f, ray ) -> bool` receives the
+	 * pixel to render and a `[ 0, 1 )` random sample for the point within it, and returns false to skip
+	 * the pixel.
 	 *
 	 * @param {Camera} camera
 	 */
@@ -1053,7 +1274,7 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 			// add a default camera ray getter. the update function is called when the camera is
 			// updated to trigger any necessary uniform updates.
-			const invViewProjectionMatrix = this._invViewProjectionMatrix;
+			const { _cameraWorldMatrix, _cameraProjectionInverse } = this;
 			this._cameraRayFnHandle = {
 				update: () => {
 
@@ -1066,25 +1287,35 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 					}
 
-					invViewProjectionMatrix.value.multiplyMatrices( camera.matrixWorld, camera.projectionMatrixInverse );
+					_cameraWorldMatrix.value.copy( camera.matrixWorld );
+					_cameraProjectionInverse.value.copy( camera.projectionMatrixInverse );
 					return false;
 
 				},
 				fn: wgslTagFn/* wgsl */`
-					fn getCameraRay( uv: vec2f, resolution: vec2f, ray: ptr<function, ${ rayStruct }> ) -> bool {
+					fn getCameraRay( pixel: vec2u, sample: vec2f, resolution: vec2f, ray: ptr<function, ${ rayStruct }> ) -> bool {
 
+						let uv = ( vec2f( pixel ) + sample ) / resolution;
 						let ndc = uv * 2.0 - vec2f( 1.0 );
-						*ray = ${ ndcToCameraRay }( ndc, ${ invViewProjectionMatrix } );
+						*ray = ${ ndcToCameraRay }( ndc, ${ _cameraWorldMatrix }, ${ _cameraProjectionInverse } );
 						return true;
 
 					}
 				`,
+				getRayOriginBounds: camera.isPerspectiveCamera || camera.isOrthographicCamera ? ( target, boundsToWorld ) => {
+
+					boundsToWorld.copy( camera.matrixWorld );
+					return expandByNearPlane( camera, target );
+
+				} : null,
 			};
 
 		}
 
 		this._bvhData.fns.getCameraRay = this._cameraRayFnHandle.fn;
 		this._cameraRayFnHandle.update();
+		this._updateCameraUniforms();
+		this._updateCameraInVolume();
 		this._pathTracer.rebuild();
 		this.reset();
 
@@ -1096,9 +1327,18 @@ export class WebGPUPathTracer extends EventDispatcher {
 	 */
 	updateMaterials() {
 
-		const { _bvhData, _renderer } = this;
-		_bvhData.updateMaterials();
-		_bvhData.textureAtlas.setTextures( _renderer, _bvhData.textures );
+		const { _bvhData, _renderer, _shadingModel, scene } = this;
+		const needsRebuild = _shadingModel.updateMaterials( scene, _renderer );
+		_bvhData.updateMaterialIndices();
+		this._updateEmissiveTriangles();
+
+		if ( needsRebuild ) {
+
+			this._pathTracer.rebuild();
+
+		}
+
+		this._updateCameraInVolume();
 		this.reset();
 
 	}
@@ -1112,6 +1352,8 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		this.scene.updateMatrixWorld( true );
 		this._bvhData.updateTransforms();
+		this._updateEmissiveTriangles();
+		this._updateCameraInVolume();
 		this.reset();
 
 	}
@@ -1128,7 +1370,65 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		}
 
+		this._updateCameraUniforms();
+		this._updateCameraInVolume();
 		this.reset();
+
+	}
+
+	_updateCameraUniforms() {
+
+		const { camera, _cameraUniforms } = this;
+		_cameraUniforms.viewMatrix.value.copy( camera.matrixWorldInverse );
+		_cameraUniforms.worldMatrix.value.copy( camera.matrixWorld );
+		_cameraUniforms.normalMatrix.value.getNormalMatrix( camera.matrixWorldInverse );
+		_cameraUniforms.position.value.setFromMatrixPosition( camera.matrixWorld );
+		_cameraUniforms.projectionMatrix.value.copy( camera.projectionMatrix );
+		_cameraUniforms.projectionMatrixInverse.value.copy( camera.projectionMatrixInverse );
+		_cameraUniforms.near.value = camera.near ?? 0;
+		_cameraUniforms.far.value = camera.far ?? 0;
+
+	}
+
+	// Rebuilds the light tree for the current materials and transforms
+	_updateEmissiveTriangles() {
+
+		this._lightsInfo.emissiveTriangles.update( this._bvhData );
+
+	}
+
+	// Sets whether camera rays may start inside a volume, as in Cycles' "is_inside_volume"
+	_updateCameraInVolume() {
+
+		const { _cameraRayFnHandle, _bvhData, _shadingModel, _pathTracer, scene } = this;
+
+		// cameras without origin bounds always count as inside
+		const hasOriginBounds = Boolean( _cameraRayFnHandle.getRayOriginBounds );
+		if ( hasOriginBounds ) {
+
+			_cameraRayFnHandle.getRayOriginBounds( _originBounds.makeEmpty(), _originToWorld );
+
+		}
+
+		let cameraInVolume = false;
+		scene.traverse( child => {
+
+			if ( cameraInVolume || ! child.isMesh ) {
+
+				return;
+
+			}
+
+			const materials = Array.isArray( child.material ) ? child.material : [ child.material ];
+			if ( materials.some( material => _shadingModel.isVolumeMaterial( material ) ) ) {
+
+				cameraInVolume = ! hasOriginBounds || _bvhData.boxIntersectsMesh( _originBounds, _originToWorld, child );
+
+			}
+
+		} );
+
+		_pathTracer.cameraInVolume = cameraInVolume;
 
 	}
 
@@ -1139,37 +1439,39 @@ export class WebGPUPathTracer extends EventDispatcher {
 	updateEnvironment() {
 
 		const {
-			_pathTracer,
+			_lightsInfo,
+			_backgroundInfo,
 			scene,
 
 			_environmentCache,
 			_backgroundCache,
 		} = this;
 
-		// update the texture if they've changed
+		// update the texture if they've changed. The background info only owns its default map, which the first
+		// scene texture replaces
+		const { envInfo } = _lightsInfo;
 		if ( _environmentCache.setFromScene( scene ) ) {
 
-			_pathTracer.setEnvironment( _environmentCache.texture );
+			envInfo.updateFrom( this._renderer, _environmentCache.texture );
 
 		}
 
 		if ( _backgroundCache.setFromScene( scene ) ) {
 
-			_pathTracer.setBackground( _backgroundCache.texture );
+			_backgroundInfo.dispose();
+			_backgroundInfo.map = _backgroundCache.texture;
 
 		}
 
 		// update the params always since they're cheap
-		_pathTracer.setEnvironmentParams(
-			scene.environmentIntensity,
-			scene.environmentRotation,
-		);
+		_rotationMatrix.makeRotationFromEuler( scene.environmentRotation ).invert();
+		envInfo.rotationNode.value.setFromMatrix4( _rotationMatrix );
+		envInfo.intensityNode.value = scene.environmentIntensity;
 
-		_pathTracer.setBackgroundParams(
-			scene.backgroundIntensity,
-			scene.backgroundRotation,
-			scene.backgroundBlurriness,
-		);
+		_rotationMatrix.makeRotationFromEuler( scene.backgroundRotation ).invert();
+		_backgroundInfo.rotationNode.value.copy( _rotationMatrix );
+		_backgroundInfo.intensity = scene.backgroundIntensity;
+		_backgroundInfo.blur = scene.backgroundBlurriness;
 
 		this.reset();
 
@@ -1180,10 +1482,8 @@ export class WebGPUPathTracer extends EventDispatcher {
 	 */
 	updateLights() {
 
-		const { _pathTracer, scene } = this;
-
-		const lights = getLights( scene );
-		_pathTracer.setLights( lights );
+		const { _lightsInfo, _renderer, scene } = this;
+		_lightsInfo.updateFrom( _renderer, getLights( scene ) );
 		this.reset();
 
 	}
@@ -1200,7 +1500,17 @@ export class WebGPUPathTracer extends EventDispatcher {
 		if ( this._size.x !== x || this._size.y !== y ) {
 
 			this._size.set( x, y );
-			this.reset();
+
+			// cameras can depend on the size
+			if ( this._cameraRayFnHandle ) {
+
+				this.updateCamera();
+
+			} else {
+
+				this.reset();
+
+			}
 
 		}
 
@@ -1214,32 +1524,94 @@ export class WebGPUPathTracer extends EventDispatcher {
 		this._pathTracer.reset();
 		this._denoiser?.reset();
 		this._resetTime = - 1;
+		this._renderTime = 0;
+		this._renderedLastCall = false;
 		this._fadeState = 0;
 		this._timer.update();
 
 		// a fresh object rather than a clear, so measurements still in flight detach
-		this._lastSampleCounts = { min: 0, max: 0, avg: 0, samplesPerSecond: 0 };
+		this._lastSampleCounts = { min: 0, max: 0, avg: 0, finished: 0, samplesPerSecond: 0, renderTime: 0, elapsedTime: 0 };
 		this._lastCompleteCheck = 0;
 		this._wasComplete = false;
-		this._frameTimeTotal = 0;
-		this._frameTimeCount = 0;
 
-		if ( this.stableNoise ) {
+		// undo the adaptation's last changes, unless the app has since taken over the budget
+		if ( this.adaptiveFrameBudget && this._fullFrameBudget !== null ) {
 
-			this._pathTracer.resetSeed();
+			this.frameBudget = this._fullFrameBudget;
+
+		}
+
+		this._fullFrameBudget = null;
+
+	}
+
+	// Sets the stage, reporting when each one starts
+	_setStage( stage ) {
+
+		if ( this._stage === stage ) {
+
+			return;
+
+		}
+
+		this._stage = stage;
+		if ( stage === STAGE_BUILDING ) {
+
+			this.dispatchEvent( { type: 'progress', stage: 'building', progress: 0 } );
+
+		} else if ( stage === STAGE_COMPILING ) {
+
+			this.dispatchEvent( { type: 'progress', stage: 'compiling', progress: null } );
+
+		} else {
+
+			this._dispatchRenderProgress( { min: 0, max: 0, avg: 0, finished: 0, samplesPerSecond: 0, renderTime: 0, elapsedTime: 0 } );
 
 		}
 
 	}
 
-	// Adapts the frame budget and preview to the tracer's latest gpu time measurement
+	// Measures the sample counts and reports them
+	_measureSamples() {
+
+		const counts = this._lastSampleCounts;
+		this.getSampleCountsAsync().then( samples => {
+
+			// skip if the render was reset or a new scene started building meanwhile
+			if ( counts === this._lastSampleCounts && this._stage === STAGE_RENDERING ) {
+
+				// save the adaptive budget once the first pixels finish, to undo the adaptation on reset
+				const { maxSamples } = this;
+				if ( this.adaptiveFrameBudget && this._fullFrameBudget === null && maxSamples > 0 && samples.max >= maxSamples ) {
+
+					this._fullFrameBudget = this.frameBudget;
+
+				}
+
+				this._dispatchRenderProgress( samples );
+
+			}
+
+		} );
+
+	}
+
+	_dispatchRenderProgress( samples ) {
+
+		const { maxSamples } = this;
+		const progress = maxSamples > 0 ? Math.min( samples.avg / maxSamples, 1 ) : null;
+		this.dispatchEvent( { type: 'progress', stage: 'rendering', progress, samples } );
+
+	}
+
+	// Adapts the frame budget to the tracer's latest gpu time measurement
 	_readTiming() {
 
 		const { timing } = this._pathTracer;
 		const { trackTimestamp } = this._renderer.backend;
-		if ( ( this.adaptiveFrameBudget || this.adaptiveDynamicRes ) && ! trackTimestamp && ! this._warnedTimestamps ) {
+		if ( this.adaptiveFrameBudget && ! trackTimestamp && ! this._warnedTimestamps ) {
 
-			console.warn( 'WebGPUPathTracer: "adaptiveFrameBudget" and "adaptiveDynamicRes" need timestamp queries. Create the renderer with "trackTimestamp: true" on a device that supports them.' );
+			console.warn( 'WebGPUPathTracer: "adaptiveFrameBudget" needs timestamp queries. Create the renderer with "trackTimestamp: true" on a device that supports them.' );
 			this._warnedTimestamps = true;
 
 		}
@@ -1251,14 +1623,6 @@ export class WebGPUPathTracer extends EventDispatcher {
 		}
 
 		this._timingCount = timing.count;
-
-		// preview measurements only size the preview
-		if ( timing.lowResMode ) {
-
-			this._lowResPixelTime = timing.frameTime / timing.pixelCount;
-			return;
-
-		}
 
 		// a measurement from before the budget changed doesn't describe the current one
 		const { frameBudget } = timing;
@@ -1291,12 +1655,10 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		}
 
-		// scale the work done to land the average on the target. A budget past the pixel count does no
-		// more work, so it is capped there.
-		const { pixelCount } = timing;
-		const next = Math.min( frameBudget, pixelCount ) * targetFrameTime / average;
+		// scale the budget to land the average on the target
+		const next = frameBudget * targetFrameTime / average;
 		const stepped = MathUtils.clamp( next, frameBudget / BUDGET_MAX_STEP, frameBudget * BUDGET_MAX_STEP );
-		this.frameBudget = MathUtils.clamp( Math.round( stepped ), MIN_FRAME_BUDGET, Math.max( MIN_FRAME_BUDGET, pixelCount ) );
+		this.frameBudget = Math.max( Math.round( stepped ), MIN_FRAME_BUDGET );
 
 	}
 
@@ -1307,7 +1669,6 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		const renderer = this._renderer;
 		const size = this._size;
-		const blitQuad = this._blitQuad;
 		const pathTracer = this._pathTracer;
 		const lowResTarget = this._lowResTarget;
 		const timer = this._timer;
@@ -1316,13 +1677,12 @@ export class WebGPUPathTracer extends EventDispatcher {
 			dynamicLowRes,
 			synchronizeRenderSize,
 			renderScale,
-			lowResScale,
-			adaptiveDynamicRes,
 			minSamples,
 			maxSamples,
 		} = this;
 
 		timer.update();
+		this._renderWatchdog.markCalled();
 
 		if ( ! this._renderer._initialized ) {
 
@@ -1330,10 +1690,21 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		}
 
-		if ( ! this.material.initialized ) {
+		if ( ! this._shadingModel.initialized ) {
 
-			this.material.init( renderer );
-			this.material.initialized = true;
+			this._shadingModel.init( renderer );
+			this._shadingModel.initialized = true;
+
+		}
+
+		// compile the kernels even while the render is delayed
+		if ( ! this.pause && this._stage > STAGE_BUILDING ) {
+
+			pathTracer.compileKernels();
+			this._setStage( pathTracer.compiling ? STAGE_COMPILING : STAGE_RENDERING );
+
+			// the textures the material graphs sampled while the kernels built join the atlas
+			this._shadingModel.updateTextures( renderer );
 
 		}
 
@@ -1366,27 +1737,9 @@ export class WebGPUPathTracer extends EventDispatcher {
 		const lowResMode = this._resetTime < renderDelay || ( firstFrame && dynamicLowRes && minSamples !== 0 );
 		if ( lowResMode ) {
 
-			let scale = lowResScale;
-			if ( adaptiveDynamicRes && this._lowResPixelTime > 0 ) {
-
-				// the pixels that fit in "targetFrameTime"
-				const pixels = this.targetFrameTime / this._lowResPixelTime;
-				const fitScale = Math.min( Math.max( Math.sqrt( pixels / ( width * height ) ), lowResScale ), 1 );
-
-				// only resize as a preview starts so it isn't restarted
-				if ( firstFrame && Math.abs( fitScale - this._lowResScale ) > LOW_RES_SCALE_CHANGE ) {
-
-					this._lowResScale = fitScale;
-
-				}
-
-				scale = this._lowResScale > 0 ? this._lowResScale : lowResScale;
-
-			}
-
-			// at most the frame budget's pixels, checked every frame since the budget adapts separately.
-			// The wavefront traces that many paths, and pixels past them are never reached in a preview
-			scale = Math.min( scale, Math.sqrt( this.frameBudget / ( width * height ) ) );
+			// the most pixels a preview frame can render within the frame budget, checked every frame since the budget
+			// adapts. Pixels past it are never reached by the wavefront in a preview
+			const scale = Math.min( Math.sqrt( pathTracer.getPreviewPixelBudget() / ( width * height ) ), 1 );
 			width = Math.max( 1, Math.floor( scale * width ) );
 			height = Math.max( 1, Math.floor( scale * height ) );
 
@@ -1395,41 +1748,55 @@ export class WebGPUPathTracer extends EventDispatcher {
 		// set the size if necessary
 		pathTracer.getSize( _resolution );
 
-		const resized = _resolution.x !== width || _resolution.y !== height;
-		if ( resized ) {
+		// copy the low res content when transitioning to the full resolution view so we can fade from
+		// it, including when the preview was already full size and nothing is resized
+		if ( ! lowResMode && pathTracer.lowResMode && dynamicLowRes ) {
 
-			if ( ! lowResMode && dynamicLowRes ) {
+			// copy every layer, not only the first
+			const { depth } = pathTracer.outputTarget;
+			lowResTarget.setSize( _resolution.x, _resolution.y, depth );
+			_outputRegion.min.set( 0, 0, 0 );
+			_outputRegion.max.set( _resolution.x, _resolution.y, depth );
+			renderer.copyTextureToTexture( pathTracer.outputTarget, lowResTarget, _outputRegion );
 
-				// copy the low reset content if we're transitioning to the full
-				// resolution view so we can fade to it
-				lowResTarget.setSize( _resolution.x, _resolution.y );
-				renderer.copyTextureToTexture( pathTracer.outputTarget, lowResTarget );
+		}
 
-			}
+		if ( _resolution.x !== width || _resolution.y !== height ) {
 
 			pathTracer.setSize( width, height );
 
 		}
 
 		// update the samples, stopping once every pixel has reached "maxSamples"
-		const samplesComplete = maxSamples > 0 && this._lastSampleCounts.min >= maxSamples;
-		if ( ! this.pause && ! samplesComplete && ( ! lowResMode || ( lowResMode && dynamicLowRes ) ) ) {
+		const samplesComplete = this._lastSampleCounts.finished >= 1;
+		let rendered = false;
+		if ( ! this.pause && ! samplesComplete && this._stage === STAGE_RENDERING && ( ! lowResMode || ( lowResMode && dynamicLowRes ) ) ) {
 
 			pathTracer.lowResMode = lowResMode;
-			pathTracer.asyncCompile = this.asyncCompile;
+			pathTracer.stableNoise = this.stableNoise;
 			pathTracer.update();
 			this._readTiming();
+			rendered = true;
 
-			// nothing renders while the kernels compile, so hold the reset timer for the low res preview
-			// and leave the last frame on screen
-			// TODO: decide what to display while the kernels compile - the last frame goes stale when the
-			// camera moves, and a rasterized preview compiles its own materials
-			if ( pathTracer.compiling ) {
+		}
 
-				this._resetTime -= delta;
-				return;
+		// count the time since a call that rendered samples
+		if ( this._renderedLastCall ) {
 
-			}
+			this._renderTime += delta;
+
+		}
+
+		this._renderedLastCall = rendered;
+
+		// nothing renders while the next scene's BVHs build or the kernels compile, so restart the preview timer and
+		// keep the last frame
+		// TODO: decide what to display meanwhile - the last frame goes stale when the camera moves, and a
+		// rasterized preview compiles its own materials
+		if ( this._stage < STAGE_RENDERING ) {
+
+			this._resetTime = - 1;
+			return;
 
 		}
 
@@ -1441,24 +1808,25 @@ export class WebGPUPathTracer extends EventDispatcher {
 		// counts every frame. A count of the camera rays dispatched would answer it in one value
 		const awaitingDenoise = Boolean( denoiser ) && ! denoiser.complete && ! denoiser.running && maxSamples > 0;
 
-		// Gate on the least converged pixel. Measuring is expensive so it stops once faded in, and
+		// Gate on the average pixel. Measuring is expensive so it stops once faded in, and
 		// the check reads the last measurement rather than waiting on this one.
 		if ( ! lowResMode ) {
 
-			if ( this._fadeState < 1 && minSamples > 0 ) {
+			// the counts can't change once every pixel has finished, so measuring stops
+			if ( ! samplesComplete && this._fadeState < 1 && minSamples > 0 ) {
 
-				this.getSampleCountsAsync();
+				this._measureSamples();
 
-			} else if ( maxSamples > 0 && this._resetTime - this._lastCompleteCheck >= COMPLETE_CHECK_INTERVAL ) {
+			} else if ( ! samplesComplete && this._resetTime - this._lastCompleteCheck >= COMPLETE_CHECK_INTERVAL ) {
 
-				// the readback stalls the gpu pipeline, so a capped render only measures a few times
-				// a second. The "complete" event and the denoiser both key off it
+				// the readback stalls the gpu pipeline, so the render only measures a few times a second.
+				// The "progress" and "complete" events and the denoiser key off it
 				this._lastCompleteCheck = this._resetTime;
-				this.getSampleCountsAsync();
+				this._measureSamples();
 
 			}
 
-			if ( this._lastSampleCounts.min >= minSamples ) {
+			if ( this._lastSampleCounts.avg >= minSamples ) {
 
 				this._fadeState += delta / this.fadeDuration;
 				this._fadeState = Math.min( 1.0, this._fadeState ) || 1.0;
@@ -1467,26 +1835,39 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		}
 
-
-		// render the content to the canvas
-		const opacity = ( lowResMode && dynamicLowRes ? 1.0 : this._fadeState );
-
 		// the low res preview is replaced moments later, so it is neither denoised nor upscaled
-		let texture = pathTracer.outputTarget;
-		if ( denoiser && ! lowResMode ) {
+		if ( ! lowResMode ) {
 
-			// "min" so every pixel has stopped, not just the average
-			if ( awaitingDenoise && this._lastSampleCounts.min >= maxSamples ) {
+			if ( awaitingDenoise && samplesComplete ) {
 
-				denoiser.update( pathTracer.outputTarget, pathTracer.auxTarget );
+				denoiser.update( this._renderInput(), pathTracer.auxTarget );
 
 			}
 
-			texture = denoiser.texture ?? texture;
+			if ( upscaler ) {
+
+				renderer.getDrawingBufferSize( _drawingBufferSize );
+				this._upscale( _drawingBufferSize.x, _drawingBufferSize.y );
+
+				// the pass above binds its own targets
+				renderer.setRenderTarget( originalTarget );
+
+			}
 
 		}
 
-		// fires once the render, and the denoiser if one is attached, has finished
+		// draws to the current render target without resizing it
+		if ( this.renderToCanvas ) {
+
+			this._drawOutput( 'beauty' );
+
+		}
+
+		// reset the renderer
+		renderer.autoClear = originalAutoClear;
+		renderer.setRenderTarget( originalTarget );
+
+		// fires once the render, and the denoiser if one is attached, has finished and the result is drawn
 		const complete = this.complete;
 		if ( complete && ! this._wasComplete ) {
 
@@ -1496,30 +1877,86 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		this._wasComplete = complete;
 
-		// the upscale and the draw only serve the display
-		if ( this.renderToCanvas ) {
+	}
 
-			if ( upscaler && ! lowResMode ) {
+	/**
+	 * Draws the render into a render target, or the canvas when `null`. "beauty" is the image as
+	 * {@link WebGPUPathTracer#renderSample} presents it, and "accumulated" is the averaged samples alone.
+	 * Targets are resized to the output's size unless "resize" is false, in which case an upscaler
+	 * upscales to the target's size. Targets receive linear values, clamped in half float targets.
+	 *
+	 * @param {RenderTarget|null} [target]
+	 * @param {Object} [options]
+	 * @param {'beauty'|'accumulated'} [options.output]
+	 * @param {boolean} [options.resize]
+	 * @note "beauty" blends, so it needs a blendable target format such as half float.
+	 */
+	renderTo( target = null, options = {} ) {
 
-				texture = upscaler.upscale( texture, this.camera );
+		const { output = 'beauty', resize = true } = options;
+		const renderer = this._renderer;
+		const originalTarget = renderer.getRenderTarget();
+		const upscaled = output === 'beauty' && this._upscaler;
 
-				// the pass above binds its own targets
-				renderer.setRenderTarget( originalTarget );
+		if ( target !== null && resize ) {
 
-			}
+			const size = upscaled ? renderer.getDrawingBufferSize( _drawingBufferSize ) : this._size;
+			target.setSize( size.x, size.y );
 
-			renderer.autoClear = dynamicLowRes ? true : opacity === 1.0;
-			blitQuad.material.transition = dynamicLowRes ? opacity : 1.0;
-			blitQuad.material.opacity = dynamicLowRes ? 1.0 : opacity;
-			blitQuad.material.fromTexture = lowResTarget;
-			blitQuad.material.texture = texture;
-			blitQuad.render( renderer );
+		} else if ( target !== null && upscaled && ! this.lowResMode ) {
+
+			this._upscale( target.width, target.height );
 
 		}
 
-		// reset the renderer
-		renderer.autoClear = originalAutoClear;
+		renderer.setRenderTarget( target );
+		this._drawOutput( output );
 		renderer.setRenderTarget( originalTarget );
+
+	}
+
+	// draws an output into the current render target
+	_drawOutput( output ) {
+
+		const renderer = this._renderer;
+		const quad = this._blitQuad;
+		const material = quad.material;
+		const originalAutoClear = renderer.autoClear;
+
+		// the accumulated samples are written as is. Blending is disabled rather than "transparent", which forces an alpha of 1
+		const beauty = output !== 'accumulated';
+		material.blending = beauty ? NormalBlending : NoBlending;
+
+		if ( beauty ) {
+
+			// the upscaled or denoised result when available
+			const { lowResMode, dynamicLowRes, minSamples } = this;
+			const texture = lowResMode ? null : this._upscaler?.texture ?? this._denoiser?.texture ?? null;
+			const opacity = lowResMode && dynamicLowRes ? 1.0 : this._fadeState;
+
+			// the preview stays under the render until it fades in, and with no "minSamples" until every pixel has a sample
+			const previewNeeded = this._fadeState < 1 || ( minSamples === 0 && this._lastSampleCounts.min < 1 );
+			renderer.autoClear = dynamicLowRes ? true : opacity === 1.0;
+			material.transition = dynamicLowRes ? opacity : 1.0;
+			material.showPreview = dynamicLowRes && ! lowResMode && previewNeeded;
+			material.opacity = dynamicLowRes ? 1.0 : opacity;
+			material.texture = texture ?? this._pathTracer.outputTarget;
+
+		} else {
+
+			material.transition = 1.0;
+			material.showPreview = false;
+			material.opacity = 1.0;
+			material.texture = this._pathTracer.outputTarget;
+
+		}
+
+		material.nearest = ! this.interpolateDisplay;
+		material.fromTexture = this._lowResTarget;
+		material.maxValue = renderer.getRenderTarget()?.texture.type === HalfFloatType ? 65504 : 0;
+		quad.render( renderer );
+
+		renderer.autoClear = originalAutoClear;
 
 	}
 
@@ -1554,8 +1991,8 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		camera.updateMatrixWorld();
 
-		// (re)build the quad if it hasn't been built or the bvh data has changed
-		if ( this._debugBoundsQuad === undefined || this._debugBoundsData !== this._bvhData ) {
+		// (re)build the quad if it hasn't been built or the bvh data or shading model has changed
+		if ( this._debugBoundsQuad === undefined || this._debugBoundsData !== this._bvhData || this._debugBoundsShadingModel !== this._shadingModel ) {
 
 			this._buildDebugBoundsQuad();
 
@@ -1587,11 +2024,11 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 	_buildDebugBoundsQuad() {
 
-		const bvhData = this._bvhData;
-		const debugBounds = getDebugBoundsFunction( bvhData );
+		const { _bvhData: bvhData, _shadingModel: shadingModel } = this;
+		const debugBounds = getDebugBoundsFunction( bvhData, shadingModel );
 
 		const material = new MeshBasicNodeMaterial();
-		material.colorNode = debugBounds( varying( uv() ) );
+		material.colorNode = debugBounds( varying( uv() ) ).context( { bvhData, shadingModel } );
 
 		if ( this._debugBoundsQuad === undefined ) {
 
@@ -1606,6 +2043,7 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		this._debugBoundsUniforms = debugBounds.uniforms;
 		this._debugBoundsData = bvhData;
+		this._debugBoundsShadingModel = shadingModel;
 
 	}
 
@@ -1707,18 +2145,18 @@ export class WebGPUPathTracer extends EventDispatcher {
 	}
 
 	/**
-	 * Frees every GPU resource held by the tracer, including any attached denoiser and upscaler.
+	 * Frees every GPU resource held by the tracer. An attached denoiser or upscaler isn't disposed.
 	 */
 	dispose() {
 
 		this._pathTracer.dispose();
-		this._denoiser?.dispose();
-		this._upscaler?.dispose();
 		this._bvhData.dispose();
-		this._bvhData.textureAtlas.dispose();
+		this._lightsInfo.dispose();
+		this._shadingModel.dispose();
 		this._environmentCache.dispose();
 		this._backgroundCache.dispose();
 		this._lowResTarget.dispose();
+		this._inputTarget?.dispose();
 
 		// FullScreenQuad.dispose only disposes the shared geometry, not the material
 		this._blitQuad.dispose();
@@ -1737,16 +2175,18 @@ export class WebGPUPathTracer extends EventDispatcher {
 
 		}
 
+		this._timer.dispose();
+		this._renderWatchdog.dispose();
+
 	}
 
 	/**
-	 * Milliseconds elapsed since the last reset.
+	 * Milliseconds spent rendering samples since the last reset.
 	 * @returns {number}
 	 */
-	// TODO: this is not completely accurate if the user has not called "renderSample" continuously
 	getRenderTime() {
 
-		return this._resetTime;
+		return this._renderTime;
 
 	}
 

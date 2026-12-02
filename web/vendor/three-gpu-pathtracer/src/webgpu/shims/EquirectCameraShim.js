@@ -1,15 +1,18 @@
-import { Matrix4 } from 'three';
+import { Matrix4, Vector3 } from 'three';
 import { uniform, PI } from 'three/tsl';
 import { wgslTagFn, rayStruct } from 'three-mesh-bvh/webgpu';
 import { EquirectCamera } from '../../objects/EquirectCamera.js';
+
+const _cameraOrigin = /* @__PURE__ */ new Vector3();
 
 EquirectCamera.prototype.getCameraRayFn = function getCameraRayFn() {
 
 	const cameraToWorld = uniform( new Matrix4() );
 	const fn = wgslTagFn/* wgsl */`
-		fn getCameraRay( uv: vec2f, resolution: vec2f, ray: ptr<function, ${ rayStruct }> ) -> bool {
+		fn getCameraRay( pixel: vec2u, sample: vec2f, resolution: vec2f, ray: ptr<function, ${ rayStruct }> ) -> bool {
 
 			// screen uv to spherical direction, matching three.js' equirect orientation
+			let uv = ( vec2f( pixel ) + sample ) / resolution;
 			let theta = ( uv.x - 0.5 ) * 2.0 * ${ PI };
 			let phi = ( 1.0 - uv.y ) * ${ PI };
 			let sinPhi = sin( phi );
@@ -32,6 +35,14 @@ EquirectCamera.prototype.getCameraRayFn = function getCameraRayFn() {
 
 	};
 
-	return { fn, update };
+	// every ray starts at the camera origin
+	const getRayOriginBounds = ( target, boundsToWorld ) => {
+
+		boundsToWorld.copy( this.matrixWorld );
+		return target.set( _cameraOrigin.set( 0, 0, 0 ), _cameraOrigin );
+
+	};
+
+	return { fn, update, getRayOriginBounds };
 
 };

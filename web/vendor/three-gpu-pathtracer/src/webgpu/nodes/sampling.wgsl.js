@@ -1,6 +1,8 @@
 import { wgslFn } from 'three/tsl';
+import { wgslTagFn } from 'three-mesh-bvh/webgpu';
 import { constants, lobeWeightsStruct } from './structs.wgsl.js';
 import { disneyFresnelFunc, iorToF0Func, schlickFresnelFunc } from './utils.wgsl.js';
+import { ifFeature } from './features.js';
 
 /*
 wi     : incident vector or light vector (pointing toward the light)
@@ -40,20 +42,25 @@ export const diffuseDirectionFunc = wgslFn( /* wgsl */ `
 
 `, [ sampleSphereFunc ] );
 
-export const getLobeWeightsFunc = wgslFn( /* wgsl */ `
+export const getLobeWeightsFunc = wgslTagFn/* wgsl */`
 
-	fn getLobeWeights( wo: vec3f, wi: vec3f, woClearcoat: vec3f, wh: vec3f, clearcoatIor: f32, surf: SurfaceRecord ) -> LobeWeights {
+	// TODO: replace the fixed clearcoat weight and "woClearcoat" with generic layers, each taking its share of the weight
+	// in turn from an array of layers
+	fn getLobeWeights( wo: vec3f, wi: vec3f, woClearcoat: vec3f, wh: vec3f, clearcoatIor: f32, surf: SurfaceRecord ) -> ${ lobeWeightsStruct } {
 
-		var weights: LobeWeights;
+		var weights: ${ lobeWeightsStruct };
 		var remaining = 1.0;
 
-		let clearcoatF0 = iorToF0( clearcoatIor );
-		let clearcoatFresnel = schlickFresnel( saturate( woClearcoat.z ), clearcoatF0 );
-		weights.clearcoat = surf.clearcoat * clearcoatFresnel;
-		remaining -= weights.clearcoat;
+		// without clearcoat the weight keeps its zero initial value, so the lobe is never selected
+		${ ifFeature( 'CLEARCOAT' )/* wgsl */`
+			let clearcoatF0 = ${ iorToF0Func }( clearcoatIor );
+			let clearcoatFresnel = ${ schlickFresnelFunc }( saturate( woClearcoat.z ), clearcoatF0 );
+			weights.clearcoat = surf.clearcoat * clearcoatFresnel;
+			remaining -= weights.clearcoat;
+		` }
 
 		// this specular lobe only handles the opaque portion of the specular
-		let fEstimate = disneyFresnel( wo, wi, wh, surf.f0, surf.eta, surf.metalness );
+		let fEstimate = ${ disneyFresnelFunc }( wo, wi, wh, surf.f0, surf.eta, surf.metalness );
 		weights.specular = remaining * ( surf.metalness + ( 1.0 - surf.metalness ) * ( 1.0 - surf.transmission ) * fEstimate );
 		remaining -= weights.specular;
 
@@ -67,7 +74,7 @@ export const getLobeWeightsFunc = wgslFn( /* wgsl */ `
 
 	}
 
-`, [ disneyFresnelFunc, schlickFresnelFunc, iorToF0Func, lobeWeightsStruct, constants ] );
+`;
 
 export const equirectDirectionToUvFn = wgslFn( /* wgsl */`
 
@@ -137,6 +144,25 @@ export const sampleHenyeyGreensteinFn = wgslFn( /* wgsl */ `
 		let sinTheta = sqrt( max( 0.0, 1.0 - cosTheta * cosTheta ) );
 		let phi = 2.0 * PI * uv.y;
 		return normalize( sinTheta * cos( phi ) * b1 + sinTheta * sin( phi ) * b2 + cosTheta * d );
+
+	}
+
+`, [ constants ] );
+
+// Evaluates the Henyey-Greenstein phase function for the cosine between the propagation and scattered directions
+// https://github.com/blender/cycles/blob/a456b761034dda42c32eef9f4aae0fa5a5c9f604/src/kernel/closure/volume_util.h#L27
+export const henyeyGreensteinPdfFn = wgslFn( /* wgsl */ `
+
+	fn henyeyGreensteinPdf( cosTheta: f32, g: f32 ) -> f32 {
+
+		if ( abs( g ) <= ${ HG_ISOTROPIC_EPSILON } ) {
+
+			return 1.0 / ( 4.0 * PI );
+
+		}
+
+		let denom = 1.0 + g * g - 2.0 * g * cosTheta;
+		return ( 1.0 - g * g ) / ( 4.0 * PI * denom * sqrt( denom ) );
 
 	}
 

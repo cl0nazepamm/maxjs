@@ -44,14 +44,31 @@ export {
 } from "./nightshot.js";
 
 export {
+  KL2_PRESET_KEYS,
+  KL2_PRESETS,
+  KL2_STAGE_DEFS,
+  Kl2Pipeline,
+  applyKl2Preset,
+  applyKl2Profile,
+  decodeKl2Png,
+  kl2GradeFromImages,
+  loadKl2Level,
+  makeIdentityKl2Grade,
+  makeKl2NoiseData,
+  makeKl2Uniforms,
+} from "./kl2.js";
+
+export {
   EffectPassNode,
   FilmPassNode,
   InfraredPassNode,
+  Kl2PassNode,
   NightshotPassNode,
   PowerShotPassNode,
   effectPass,
   filmPass,
   infraredPass,
+  kl2Pass,
   nightshotPass,
   powerShotPass,
   solarFlarePass,

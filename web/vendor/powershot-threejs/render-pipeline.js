@@ -9,6 +9,7 @@ import {
 
 import { FilmPipeline } from "./film.js";
 import { InfraredPipeline } from "./infrared.js";
+import { Kl2Pipeline } from "./kl2.js";
 import { NightshotPipeline } from "./nightshot.js";
 import { Pipeline } from "./pipeline.js";
 import { SolarFlarePipeline } from "./solar-flare.js";
@@ -306,6 +307,36 @@ export class NightshotPassNode extends EffectPassNode {
 }
 
 /**
+ * Kane & Lynch 2 digital-camcorder adapter. Scene depth for the near/far
+ * grade blend is opt-in: pass `depthTexture` (a texture, a texture node such
+ * as `scenePass.getTexture("depth")`, or a per-frame function). Without it
+ * the pipeline's `P.depthBlend` knob picks the blend.
+ */
+export class Kl2PassNode extends EffectPassNode {
+  constructor(inputNode, pipeline = null, options = {}) {
+    super(inputNode, pipeline, {
+      createEffect: (renderer) => new Kl2Pipeline(renderer),
+      ...options,
+    });
+
+    this.depthTexture = options.depthTexture || null;
+    const additionalRenderOptions = options.renderOptions || null;
+
+    this.renderOptions = (frame, node, effect) => ({
+      ...(this.depthTexture
+        ? { depthTexture: resolveRenderValue(this.depthTexture, frame, node, effect) }
+        : {}),
+      ...defaultRenderOptions(additionalRenderOptions, frame, node, effect),
+    });
+  }
+
+  setDepthTexture(depthTexture) {
+    this.depthTexture = depthTexture;
+    return this;
+  }
+}
+
+/**
  * Scene-linear adapter for the physically based spectral lens flare.
  *
  * Unlike the generic texture effects, this pass also transports the camera,
@@ -390,6 +421,11 @@ export function nightshotPass(inputNode, pipelineOrOptions = null, options = {})
     return new NightshotPassNode(inputNode, null, pipelineOrOptions);
   }
   return new NightshotPassNode(inputNode, pipelineOrOptions, options);
+}
+
+export function kl2Pass(inputNode, pipelineOrOptions = null, options = {}) {
+  const normalized = normalizeEffectArgs(pipelineOrOptions, options);
+  return new Kl2PassNode(inputNode, normalized.effect, normalized.options);
 }
 
 export function solarFlarePass(inputNode, flareOrOptions = null, options = {}) {

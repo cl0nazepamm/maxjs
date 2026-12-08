@@ -18,9 +18,11 @@
 //     which deletes them from the subtrees this run mirrors (removed
 //     modules, old vendor trees). Other top-level target entries are
 //     never touched.
-//   - node_modules/ and vendor/ are huge but rarely change, so they are
-//     skipped unless --include-vendor is passed. Pass it after a vendor
-//     bump; the first sync of these is the slow one.
+//   - vendor/ is huge but rarely changes, so it is skipped unless
+//     --include-vendor is passed. Pass it after a vendor bump; the first
+//     sync of it is the slow one.
+//   - node_modules/ and the npm manifests are never mirrored: the runtime
+//     loads nothing from them.
 
 import { stat, mkdir, readdir, copyFile, rm } from 'node:fs/promises';
 import { existsSync, watch as watchSync } from 'node:fs';
@@ -32,14 +34,15 @@ const __dirname  = path.dirname(__filename);
 const REPO_ROOT  = path.resolve(__dirname, '..');
 const SRC_DEFAULT = path.join(REPO_ROOT, 'web');
 
-// Subpaths under web/ that are generated runtime data and should never be
-// mirrored into a project folder.
-const ARTIFACT_SUBPATHS = new Set(['snapshots']);
+// Subpaths under web/ that are not part of the runtime and should never be
+// mirrored into a project folder: generated snapshot data, a local npm
+// install and its manifests.
+const ARTIFACT_SUBPATHS = new Set(['snapshots', 'node_modules', 'package.json', 'package-lock.json']);
 
 // Subpaths under web/ that are huge but worth syncing the first time.
 // Watch mode skips these by default unless --include-vendor is passed,
 // since they don't change during normal iteration.
-const HEAVY_SUBPATHS = new Set(['vendor', 'node_modules']);
+const HEAVY_SUBPATHS = new Set(['vendor']);
 
 function parseArgs(argv) {
     const args = {
@@ -175,7 +178,7 @@ async function syncOnce({ src, dst, paths, skipHeavy, prune = false }) {
         `[deploy-web] ${accum.copied} copied, ${accum.skipped} skipped, ` +
         (prune ? `${accum.pruned} pruned, ` : '') +
         `${fmt(accum.bytes)} in ${ms.toFixed(0)} ms` +
-        (skipHeavy ? '  (skipped vendor/, node_modules/)' : ''),
+        (skipHeavy ? '  (skipped vendor/)' : ''),
     );
     return accum;
 }
@@ -192,7 +195,7 @@ function watchMode({ src, dst, paths }) {
 
     console.log(`[deploy-web] watching ${path.relative(REPO_ROOT, src) || '.'}/`);
     console.log(`[deploy-web] target ${dst}`);
-    console.log(`[deploy-web] vendor/ + node_modules/ skipped in watch mode (use --include-vendor to include)`);
+    console.log(`[deploy-web] vendor/ skipped in watch mode (use --include-vendor to include)`);
 
     let pending = null;
 

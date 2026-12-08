@@ -162,17 +162,21 @@ assert.match(animationSource, /syncAnimatedLightTarget\(target\)/,
 assert.match(animationSource, /\.set\(0, -ANIMATED_LIGHT_TARGET_DISTANCE, 0\)/,
     'animated light targeting preserves the exported Max -Y beam convention');
 
-assert.match(snapshotExportSource, /const std::wstring bvhDependency = webDir \+ L"\\\\node_modules\\\\three-mesh-bvh";/,
+assert.match(snapshotExportSource, /const std::wstring bvhVendor = webDir \+ L"\\\\vendor\\\\three-mesh-bvh";/,
     'standalone export resolves three-mesh-bvh for runtime layers');
-assert.match(snapshotExportSource, /CopyDirectoryRecursive\(bvhDependency, outDir \+ L"\\\\node_modules\\\\three-mesh-bvh"\)/,
+assert.match(snapshotExportSource, /CopyDirectoryRecursive\(bvhVendor, outDir \+ L"\\\\vendor\\\\three-mesh-bvh"\)/,
     'standalone export copies three-mesh-bvh beside the snapshot runtime');
+assert.doesNotMatch(snapshotExportSource, /node_modules/,
+    'standalone export reads nothing from node_modules');
 assert.match(snapshotExportSource, /CopyDirectoryRecursive\(speedballVendor, outDir \+ L"\\\\vendor\\\\speedball-gi"\)/,
     'standalone export copies Speedball for the speedball probe mode');
 for (const page of snapshotPages) {
     assert.match(page, /"speedball-gi": "\.\/vendor\/speedball-gi\/js\/index\.js"/,
         'every snapshot shell maps Speedball to the copied vendor');
-    assert.match(page, /"three-mesh-bvh": "\.\/node_modules\/three-mesh-bvh\/src\/index\.js"/,
-        'every snapshot shell maps three-mesh-bvh to the copied dependency');
+    assert.match(page, /"three-mesh-bvh": "\.\/vendor\/three-mesh-bvh\/src\/index\.js"/,
+        'every snapshot shell maps three-mesh-bvh to the copied vendor');
+    assert.doesNotMatch(page, /node_modules/,
+        'every snapshot shell loads its runtime from the copied vendor folders');
 }
 assert.match(probeReplay, /exported\?\.settings\?\.mode === 'speedball'/,
     'snapshot probes replay the speedball mode');

@@ -49,7 +49,7 @@ the Max-exported nested normal map pixel comparison unmodified.
 
 `vendor/three-gpu-pathtracer` is three-gpu-pathtracer `main` at `403849853d`
 (2026-12-02; unreleased — 0.0.28 still targets three-mesh-bvh 0.9's `BVHComputeData`
-storage). It peers on `three-mesh-bvh` `0.10.0` from `web/node_modules`.
+storage). It peers on `three-mesh-bvh` `0.10.0` in `vendor/three-mesh-bvh`.
 
 ## App-side safeguards still present
 

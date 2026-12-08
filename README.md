@@ -219,6 +219,8 @@ Requirements:
 - 3ds Max SDK for the target version.
 - WebView2 Runtime.
 
+The web runtime is vendored in `web/vendor` (Three.js r187, three-mesh-bvh and the other runtime packages). Building, running and exporting snapshots need no `npm install`; `web/package.json` is only for the Node smoke tests in `tools/`.
+
 Build and deploy for the installed target:
 
 ```bat

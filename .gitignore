@@ -51,3 +51,6 @@ package-lock.json
 !web/vendor/three-r187/examples/**
 !web/vendor/three-r187/package.json
 !web/vendor/three-gpu-pathtracer/package.json
+!web/vendor/three-mesh-bvh/src/core/build/
+!web/vendor/three-mesh-bvh/src/core/build/**
+!web/vendor/three-mesh-bvh/package.json

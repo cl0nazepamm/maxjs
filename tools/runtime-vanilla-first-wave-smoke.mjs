@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
-import * as THREE from '../web/node_modules/three/build/three.module.js';
+import * as THREE from '../web/vendor/three-r187/build/three.module.js';
 import { COMMAND_TYPES, DELTA_FRAME_MAGIC, DELTA_FRAME_VERSION } from '../web/js/protocol.js';
 
 const NOOP = () => {};

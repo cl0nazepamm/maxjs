@@ -192,13 +192,13 @@
 
         // The snapshot import maps resolve three-mesh-bvh for runtime layers
         // and Speedball's scene BVH.
-        const std::wstring bvhDependency = webDir + L"\\node_modules\\three-mesh-bvh";
-        if (!DirectoryExists(bvhDependency + L"\\src")) {
-            error = L"Snapshot runtime dependency missing: web/node_modules/three-mesh-bvh/src";
+        const std::wstring bvhVendor = webDir + L"\\vendor\\three-mesh-bvh";
+        if (!DirectoryExists(bvhVendor + L"\\src")) {
+            error = L"Snapshot runtime dependency missing: web/vendor/three-mesh-bvh/src";
             return false;
         }
-        if (!CopyDirectoryRecursive(bvhDependency, outDir + L"\\node_modules\\three-mesh-bvh")) {
-            error = L"Failed to copy snapshot runtime three-mesh-bvh dependency";
+        if (!CopyDirectoryRecursive(bvhVendor, outDir + L"\\vendor\\three-mesh-bvh")) {
+            error = L"Failed to copy snapshot runtime three-mesh-bvh vendor";
             return false;
         }
 

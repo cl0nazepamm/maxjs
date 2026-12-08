@@ -2,8 +2,7 @@
 //
 // snapshot-deploy.mjs — strip duplicate runtime artifacts from snapshot
 // folders so each iter under web/snapshots/ is small and reuses the
-// canonical web/js + web/vendor + web/node_modules served by
-// `npm run snapshot:serve`.
+// canonical web/js + web/vendor served by `npm run snapshot:serve`.
 //
 // The exporter still writes index.html + a copy of the runtime tree
 // alongside snapshot.json + scene.m3. That works for self-hosted
@@ -38,7 +37,7 @@ const STRIP_PATHS = [
     'index.html',          // legacy live-viewer wrapper; superseded by web/snapshot.html
     'js',                  // duplicate of web/js
     'vendor',              // duplicate of web/vendor (~29 MB)
-    'node_modules',        // duplicate of web/node_modules (~110 MB)
+    'node_modules',        // older exports carry a three-mesh-bvh copy here; web/vendor serves it
     'package.json',
     'package-lock.json',
 ];

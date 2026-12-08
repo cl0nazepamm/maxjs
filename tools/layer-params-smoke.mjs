@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import * as THREE from '../web/node_modules/three/build/three.module.js';
+import * as THREE from '../web/vendor/three-r187/build/three.module.js';
 import { createLayerParamController } from '../web/js/layer_params.js';
 
 const changes = [];

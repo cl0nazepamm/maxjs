@@ -5,6 +5,14 @@
 // descendant-only island (eyes, teeth, accessories) contains only children of
 // that control. A rig binding drives every direct copy and inserts an identity
 // follower above descendant-only roots, preserving their own local animation.
+//
+// A skin root can sit below several driven controls it does not contain (hair
+// skinned only to the head, under spine/neck controls). Each such control puts
+// its own follower above that root; followers stack between the mesh and the
+// root in authored order, ancestors outermost, and each one applies its
+// control's delta measured at the control's rest pose. Stacked that way the
+// deltas compose exactly like the authored chain, whatever order the controls
+// update in.
 
 import { freezePlainObject } from './layer_utils.js';
 
@@ -27,6 +35,22 @@ function createRigFacade({ THREE, nodeMap, maxScene, getAdapter, isActive = () =
         return Number.isFinite(parentHandle) && parentHandle > 0 ? parentHandle : null;
     };
 
+    const isFollowerProxy = (object) => object?.userData?.maxjsRigFollower === true;
+
+    // A skin root: the mesh's own child, possibly under rig followers only.
+    const isMeshLevelBone = (bone, mesh) => {
+        let parent = bone?.parent;
+        while (isFollowerProxy(parent)) parent = parent.parent;
+        return parent === mesh;
+    };
+
+    const isFollowerAbove = (proxy, bone) => {
+        for (let parent = bone?.parent; isFollowerProxy(parent); parent = parent.parent) {
+            if (parent === proxy) return true;
+        }
+        return false;
+    };
+
     const isAuthoredDescendant = (handle, ancestorHandle) => {
         const seen = new Set();
         let cursor = Number(handle);
@@ -45,6 +69,7 @@ function createRigFacade({ THREE, nodeMap, maxScene, getAdapter, isActive = () =
         const targetHandle = Number(targetAdapter.handle);
         if (!Number.isFinite(targetHandle)) return null;
         const directBones = new Map();
+        // root bone -> { mesh, root, proxy }
         const followers = new Map();
         const deltaMatrix = new THREE.Matrix4();
         const deltaQuaternion = new THREE.Quaternion();
@@ -54,6 +79,7 @@ function createRigFacade({ THREE, nodeMap, maxScene, getAdapter, isActive = () =
         const worldDelta = new THREE.Matrix4();
         const meshWorldInverse = new THREE.Matrix4();
         const proxyLocal = new THREE.Matrix4();
+        const restLocal = new THREE.Matrix4();
         let disposed = false;
 
         function resetFollower(entry) {
@@ -62,66 +88,77 @@ function createRigFacade({ THREE, nodeMap, maxScene, getAdapter, isActive = () =
             entry.proxy.updateWorldMatrix(false, true);
         }
 
+        // Splice the follower out: whatever it held (the root or an inner
+        // follower) moves up to its parent.
         function disposeFollower(entry) {
             resetFollower(entry);
-            const parent = entry.proxy.parent ?? entry.mesh;
-            for (const root of entry.roots) {
-                if (root?.parent === entry.proxy && parent?.isObject3D) parent.add(root);
-            }
-            entry.proxy.parent?.remove(entry.proxy);
+            const parent = entry.proxy.parent;
+            if (!parent?.isObject3D) return;
+            for (const child of [...entry.proxy.children]) parent.add(child);
+            parent.remove(entry.proxy);
         }
 
-        function ensureFollower(mesh, roots) {
-            let entry = followers.get(mesh);
-            if (!entry) {
-                const proxy = new THREE.Object3D();
-                proxy.name = `__maxjs_rig_${targetHandle}_${mesh.userData?.maxjsHandle ?? mesh.id}__`;
-                proxy.matrixAutoUpdate = false;
-                proxy.matrix.identity();
-                proxy.userData.maxjsRigFollower = true;
-                proxy.userData.maxjsRigTargetHandle = targetHandle;
-                mesh.add(proxy);
-                entry = { mesh, proxy, roots: [] };
-                followers.set(mesh, entry);
+        // One follower per descendant-only root, placed below the followers of
+        // this control's authored ancestors and above those of its descendants.
+        function ensureFollower(mesh, root) {
+            const existing = followers.get(root);
+            if (existing) {
+                if (existing.mesh === mesh && isFollowerAbove(existing.proxy, root)) return existing;
+                disposeFollower(existing);
+                followers.delete(root);
             }
-            for (const root of roots) {
-                if (!entry.roots.includes(root)) entry.roots.push(root);
-                if (root.parent === mesh) entry.proxy.add(root);
+            const chain = [];
+            for (let parent = root.parent; isFollowerProxy(parent); parent = parent.parent) chain.unshift(parent);
+            let outer = mesh;
+            let inner = root;
+            for (const follower of chain) {
+                const followerTarget = Number(follower.userData.maxjsRigTargetHandle);
+                if (!isAuthoredDescendant(targetHandle, followerTarget)) {
+                    inner = follower;
+                    break;
+                }
+                outer = follower;
             }
+            const proxy = new THREE.Object3D();
+            proxy.name = `__maxjs_rig_${targetHandle}_${mesh.userData?.maxjsHandle ?? mesh.id}__`;
+            proxy.matrixAutoUpdate = false;
+            proxy.matrix.identity();
+            proxy.userData.maxjsRigFollower = true;
+            proxy.userData.maxjsRigTargetHandle = targetHandle;
+            outer.add(proxy);
+            proxy.add(inner);
+            proxy.updateWorldMatrix(false, true);
+            const entry = { mesh, root, proxy };
+            followers.set(root, entry);
             return entry;
         }
 
         function refresh() {
             if (disposed || !isActive()) return false;
             const nextDirect = new Map();
-            const nextFollowerMeshes = new Set();
+            const nextRoots = new Set();
             const seenMeshes = new Set();
 
             for (const object of nodeMap.values()) {
                 if (!object?.isSkinnedMesh || !object.skeleton || seenMeshes.has(object)) continue;
                 seenMeshes.add(object);
                 const bones = object.skeleton.bones ?? [];
-                const direct = bones.filter(bone => authoredHandleFromBone(bone) === targetHandle);
-                if (direct.length > 0) {
-                    for (const bone of direct) {
-                        const scopedHandle = bone.userData?.maxjsHandle;
-                        const adapter = getAdapter(scopedHandle, bone);
-                        if (adapter) nextDirect.set(scopedHandle, adapter);
-                    }
-                    continue;
+                for (const bone of bones) {
+                    if (authoredHandleFromBone(bone) !== targetHandle) continue;
+                    const scopedHandle = bone.userData?.maxjsHandle;
+                    const adapter = getAdapter(scopedHandle, bone);
+                    if (adapter) nextDirect.set(scopedHandle, adapter);
                 }
                 if (options.followDescendants === false) continue;
 
-                const boneSet = new Set(bones);
-                const existingProxy = followers.get(object)?.proxy ?? null;
-                const roots = bones.filter((bone) => (
-                    !boneSet.has(bone.parent)
-                    && (bone.parent === object || bone.parent === existingProxy)
-                    && isAuthoredDescendant(authoredHandleFromBone(bone), targetHandle)
-                ));
-                if (roots.length === 0) continue;
-                ensureFollower(object, roots);
-                nextFollowerMeshes.add(object);
+                // Roots below this control whose skin lacks the bones in
+                // between, including skins that also hold a direct copy.
+                for (const bone of bones) {
+                    if (!isMeshLevelBone(bone, object)) continue;
+                    if (!isAuthoredDescendant(authoredHandleFromBone(bone), targetHandle)) continue;
+                    ensureFollower(object, bone);
+                    nextRoots.add(bone);
+                }
             }
 
             if (nextDirect.size === 0 && targetAdapter.raw?.isBone) {
@@ -134,23 +171,41 @@ function createRigFacade({ THREE, nodeMap, maxScene, getAdapter, isActive = () =
             directBones.clear();
             for (const [handle, adapter] of nextDirect) directBones.set(handle, adapter);
 
-            for (const [mesh, entry] of [...followers]) {
-                if (nextFollowerMeshes.has(mesh)) continue;
+            for (const [root, entry] of [...followers]) {
+                if (nextRoots.has(root)) continue;
                 disposeFollower(entry);
-                followers.delete(mesh);
+                followers.delete(root);
             }
             return directBones.size > 0 || followers.size > 0;
         }
 
-        function getBaseTargetWorld() {
+        // Local matrix without runtime overrides (an overridden bone keeps its
+        // pre-override base in the transform state).
+        function restLocalOf(bone) {
+            const handle = bone.userData?.maxjsHandle;
+            const transform = handle != null ? getAdapter(handle, bone)?.transform : null;
+            if (transform?.hasOverride) {
+                const base = transform.baseSnapshot();
+                if (Array.isArray(base?.matrix)) return restLocal.fromArray(base.matrix);
+            }
+            return restLocal.copy(bone.matrix);
+        }
+
+        // Rest world of the target: a direct copy's chain of pre-override
+        // locals up to its mesh, followers skipped (they are identity at rest).
+        function getRestTargetWorld() {
             const representative = directBones.values().next().value;
             const raw = representative?.raw;
-            const base = representative?.transform?.baseSnapshot?.();
-            if (raw?.isObject3D && Array.isArray(base?.matrix)) {
-                targetWorld.fromArray(base.matrix);
-                if (raw.parent?.isObject3D) {
-                    raw.parent.updateWorldMatrix(true, false);
-                    targetWorld.premultiply(raw.parent.matrixWorld);
+            if (raw?.isObject3D) {
+                targetWorld.identity();
+                let node = raw;
+                while (node?.isBone || isFollowerProxy(node)) {
+                    if (node.isBone) targetWorld.premultiply(restLocalOf(node));
+                    node = node.parent;
+                }
+                if (node?.isObject3D) {
+                    node.updateWorldMatrix(true, false);
+                    targetWorld.premultiply(node.matrixWorld);
                 }
                 return targetWorld;
             }
@@ -163,7 +218,7 @@ function createRigFacade({ THREE, nodeMap, maxScene, getAdapter, isActive = () =
 
         function applyFollowers() {
             if (followers.size === 0) return;
-            const baseWorld = getBaseTargetWorld();
+            const baseWorld = getRestTargetWorld();
             if (!baseWorld) return;
             targetWorldInverse.copy(baseWorld).invert();
             worldDelta.copy(baseWorld).multiply(deltaMatrix).multiply(targetWorldInverse);
@@ -241,7 +296,7 @@ function createRigFacade({ THREE, nodeMap, maxScene, getAdapter, isActive = () =
             get target() { return targetAdapter; },
             get exists() { return !disposed && targetAdapter.exists; },
             get directCount() { return directBones.size; },
-            get followerCount() { return followers.size; },
+            get followerCount() { return new Set([...followers.values()].map(entry => entry.mesh)).size; },
             refresh,
             setRotationEuler,
             setQuaternion,

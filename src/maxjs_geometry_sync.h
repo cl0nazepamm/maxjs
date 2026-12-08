@@ -11,6 +11,7 @@
 #include <splshape.h>
 #include <modstack.h>
 #include <Scene/IHairModifier.h>
+#include <ilayer.h>
 
 #include "maxjs_core_utils.h"
 #include "threejs_deform.h"
@@ -904,8 +905,47 @@ static bool ShouldExtractRenderableShape(INode* node, TimeValue t, const ObjectS
 // Fast-path visibility (delta / xform / audio hashes) must match layer hidden + renderable.
 // Sending only IsNodeHidden caused non-renderable meshes to receive vis=1 every frame and fight
 // props.rend on the JS side (flicker).
+// Layers max.js never syncs, matched by name (case-insensitive) on the node's
+// layer or any parent layer. MorpherTargets holds one full mesh per morph
+// channel; Morpher already carries those shapes, so syncing the targets only
+// streams millions of hidden-in-intent triangles. Nodes there are treated
+// exactly like hidden nodes: no geometry, no snapshot export, still
+// transform carriers for children, and visible again once moved out.
+static bool IsMaxJsIgnoredLayerName(const MCHAR* name) {
+    return name && _wcsicmp(name, _M("MorpherTargets")) == 0;
+}
+
+// Per-thread cache keyed by layer pointer, refreshed every 500 ms so a
+// rename or a deleted-and-reused layer pointer settles within half a second.
+static bool IsMaxJsIgnoredLayer(ILayer* layer) {
+    if (!layer) return false;
+    thread_local std::unordered_map<ILayer*, bool> cache;
+    thread_local ULONGLONG cacheStamp = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - cacheStamp > 500) { cache.clear(); cacheStamp = now; }
+    const auto it = cache.find(layer);
+    if (it != cache.end()) return it->second;
+    bool ignored = false;
+    ILayer* current = layer;
+    for (int depth = 0; current && depth < 64 && !ignored; ++depth) {
+        const MSTR name = current->GetName();
+        ignored = IsMaxJsIgnoredLayerName(name.data());
+        current = current->GetParentLayer();
+    }
+    cache.emplace(layer, ignored);
+    return ignored;
+}
+
+// max.js "hidden": hidden in Max (node or layer) or on an ignored layer.
+// Every sync, visibility and export path uses this, never IsNodeHidden.
+static bool IsMaxJsNodeHidden(INode* node) {
+    if (!node) return true;
+    if (node->IsNodeHidden(TRUE)) return true;
+    return IsMaxJsIgnoredLayer(static_cast<ILayer*>(node->GetReference(NODE_LAYER_REF)));
+}
+
 static bool IsMaxJsSyncDrawVisible(INode* node) {
-    return node && !node->IsNodeHidden(TRUE) && node->Renderable();
+    return node && !IsMaxJsNodeHidden(node) && node->Renderable();
 }
 
 static uint64_t HashNodeGeometryState(INode* node, TimeValue t) {

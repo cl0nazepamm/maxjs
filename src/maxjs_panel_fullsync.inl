@@ -93,7 +93,7 @@
                 for (int c = 0; c < parent->NumberOfChildren(); c++) {
                     INode* node = parent->GetChildNode(c);
                     if (!node) continue;
-                    if (node->IsNodeHidden(TRUE)) {
+                    if (IsMaxJsNodeHidden(node)) {
                         collectInstances(node);
                         continue;
                     }
@@ -207,7 +207,7 @@
             }
             // Hidden render nodes are skipped, but their helper/group parents
             // above still stay in sync as transform-only hierarchy carriers.
-            if (node->IsNodeHidden(TRUE)) {
+            if (IsMaxJsNodeHidden(node)) {
                 WriteSceneNodes(node, t, ss, first, prevGeom, cameraLightCarriers, materialLibrary);
                 continue;
             }
@@ -926,7 +926,7 @@
                 for (int c = 0; c < parent->NumberOfChildren(); c++) {
                     INode* node = parent->GetChildNode(c);
                     if (!node) continue;
-                    if (node->IsNodeHidden(TRUE)) {
+                    if (IsMaxJsNodeHidden(node)) {
                         collectInstances(node);
                         continue;
                     }

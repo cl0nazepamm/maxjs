@@ -1223,21 +1223,21 @@
                 // (e.g. PointHelper on a hidden layer) may have visible children.
                 ObjectState os = node->EvalWorldState(t);
                 if (os.obj && IsThreeJSAudioClassID(os.obj->ClassID())) {
-                    if (options.includeAudios && !node->IsNodeHidden(TRUE)) {
+                    if (options.includeAudios && !IsMaxJsNodeHidden(node)) {
                         runtimeFeatures.audio = true;
                     }
                     collect(node);
                     continue;
                 }
                 if (os.obj && IsThreeJSGLTFClassID(os.obj->ClassID())) {
-                    if (options.includeGLTFs && !node->IsNodeHidden(TRUE)) {
+                    if (options.includeGLTFs && !IsMaxJsNodeHidden(node)) {
                         runtimeFeatures.gltfs = true;
                     }
                     collect(node);
                     continue;
                 }
                 if (os.obj && IsThreeJSLightClassID(os.obj->ClassID()) &&
-                    options.includeLights && !node->IsNodeHidden(TRUE)) {
+                    options.includeLights && !IsMaxJsNodeHidden(node)) {
                     runtimeFeatures.lights += 1;
                 }
                 if (IsForestPackNode(node) || IsRailCloneNode(node) ||
@@ -1251,7 +1251,7 @@
                 snapshotNode.parentHandle = GetMaxJSParentHandle(node);
                 snapshotNode.node = node;
                 snapshotNode.visible =
-                    !node->IsNodeHidden(TRUE) && node->GetVisibility(t) > 0.0f && node->Renderable();
+                    !IsMaxJsNodeHidden(node) && node->GetVisibility(t) > 0.0f && node->Renderable();
 
                 if (IsMaxJSHierarchyNode(node, t)) {
                     snapshotNode.visible = IsMaxJsSyncDrawVisible(node);
@@ -1263,7 +1263,7 @@
 
                 // Skip hidden render nodes from extraction but still recurse below.
                 // Hidden helper/group parents above still export transform-only.
-                if (node->IsNodeHidden(TRUE)) {
+                if (IsMaxJsNodeHidden(node)) {
                     collect(node);
                     continue;
                 }
@@ -1419,7 +1419,7 @@
                 for (int c = 0; c < parent->NumberOfChildren(); ++c) {
                     INode* node = parent->GetChildNode(c);
                     if (!node) continue;
-                    if (node->IsNodeHidden(TRUE)) {
+                    if (IsMaxJsNodeHidden(node)) {
                         collectInstances(node);
                         continue;
                     }

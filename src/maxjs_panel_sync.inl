@@ -2769,7 +2769,7 @@
                     return;
                 }
                 if (IsTrackedHandle(current->GetHandle())) return;
-                if (current->IsNodeHidden(TRUE)) return;
+                if (IsMaxJsNodeHidden(current)) return;
 
                 // A newly visible supported scene node may need bootstrap data,
                 // but helpers/non-renderables should not escalate visibility edits.
@@ -6388,7 +6388,7 @@
                 for (int i = 0; i < parent->NumberOfChildren(); i++) {
                     INode* node = parent->GetChildNode(i);
                     if (!node) continue;
-                    if (node->IsNodeHidden(TRUE) && !includeVisibility) {
+                    if (IsMaxJsNodeHidden(node) && !includeVisibility) {
                         collectLights(node);
                         continue;
                     }
@@ -6420,7 +6420,7 @@
                 for (int i = 0; i < parent->NumberOfChildren(); i++) {
                     INode* node = parent->GetChildNode(i);
                     if (!node) continue;
-                    if (node->IsNodeHidden(TRUE) && !includeVisibility) {
+                    if (IsMaxJsNodeHidden(node) && !includeVisibility) {
                         collectAudios(node);
                         continue;
                     }
@@ -6452,7 +6452,7 @@
                 for (int i = 0; i < parent->NumberOfChildren(); i++) {
                     INode* node = parent->GetChildNode(i);
                     if (!node) continue;
-                    if (node->IsNodeHidden(TRUE) && !includeVisibility) {
+                    if (IsMaxJsNodeHidden(node) && !includeVisibility) {
                         collectGLTFs(node);
                         continue;
                     }
@@ -6529,7 +6529,7 @@
             for (int c = 0; c < parent->NumberOfChildren(); ++c) {
                 INode* node = parent->GetChildNode(c);
                 if (!node) continue;
-                if (node->IsNodeHidden(TRUE)) {
+                if (IsMaxJsNodeHidden(node)) {
                     collectHair(node);
                     continue;
                 }

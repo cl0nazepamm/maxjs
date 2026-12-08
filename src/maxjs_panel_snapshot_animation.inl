@@ -234,7 +234,7 @@
             }
 
             const bool visible =
-                !node->IsNodeHidden(TRUE) && node->GetVisibility(sampleTime) > 0.0f;
+                !IsMaxJsNodeHidden(node) && node->GetVisibility(sampleTime) > 0.0f;
 
             matrixTrack.times.push_back(seconds);
             matrixTrack.values.insert(

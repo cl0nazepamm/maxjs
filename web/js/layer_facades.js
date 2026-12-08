@@ -453,6 +453,24 @@ function createRendererFacade(
         const rt = pmrem.fromEquirectangular(texture);
         return retainPMREMTexture(rt);
     }
+    // GPU compute for layers: TSL ComputeNodes (`Fn(...)().compute(count)`).
+    // WebGPU only, like ctx.deform.simulate: the TSL_GL backend's transform-
+    // feedback compute cannot write storage at arbitrary indices, and classic
+    // WebGL has none. Dispatches are queued before the next frame's draws, so
+    // a kernel run from `update` feeds that frame.
+    function computeSupported() {
+        return renderer?.backend?.isWebGPUBackend === true && typeof renderer?.compute === 'function';
+    }
+    function compute(computeNodes, dispatchSize = null) {
+        if (!isActive() || !computeSupported()) return false;
+        renderer.compute(computeNodes, dispatchSize);
+        return true;
+    }
+    async function computeAsync(computeNodes, dispatchSize = null) {
+        if (!isActive() || !computeSupported()) return false;
+        await renderer.computeAsync(computeNodes, dispatchSize);
+        return true;
+    }
     return freezePlainObject({
         get capabilities() { return renderer.capabilities; },
         get info() { return renderer.info; },
@@ -460,6 +478,9 @@ function createRendererFacade(
         get width() { return renderer.domElement?.width ?? 0; },
         get height() { return renderer.domElement?.height ?? 0; },
         get sceneRoot() { return scene; },
+        get supportsCompute() { return computeSupported(); },
+        compute,
+        computeAsync,
         pmremFromScene,
         pmremFromEquirectangular,
     });

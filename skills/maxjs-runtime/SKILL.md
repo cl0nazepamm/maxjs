@@ -317,7 +317,7 @@ Do not replace whole synced objects or bypass the adapter for this pattern. Raw 
 ## Other Important `ctx` APIs
 
 - `ctx.camera`: camera adapter.
-- `ctx.renderer`: renderer info/capabilities.
+- `ctx.renderer`: renderer info/capabilities, plus GPU compute: `ctx.renderer.supportsCompute` (WebGPU backend only; false on TSL_GL and classic WebGL), `ctx.renderer.compute(computeNodes, dispatchSize?)` / `computeAsync(...)` run TSL ComputeNodes (`Fn(...)().compute(count)`) and return `false` instead of dispatching when compute is unsupported or the layer is stale. A dispatch from `update` lands before that frame's draws. Keep a CPU or disabled fallback for non-WebGPU snapshots, and `dispose()` your compute nodes and storage attributes.
 - `ctx.instances`: read/write synced instanced groups (ForestPack / RailClone scatters) that render as `THREE.InstancedMesh`.
 - `ctx.input`: event helper with auto-cleanup.
 - `ctx.clock`: JS runtime time, `{ dt, elapsed }`.

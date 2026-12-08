@@ -1,0 +1,32 @@
+#include "maxjs_version.h"
+#include <windows.h>
+
+// Version resource of maxjs.gup: the Details tab of its file properties and
+// the version an installer or script reads. maxjs_version.h is generated from
+// the project() version in CMakeLists.txt.
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     MAXJS_VERSION_MAJOR, MAXJS_VERSION_MINOR, MAXJS_VERSION_PATCH, 0
+PRODUCTVERSION  MAXJS_VERSION_MAJOR, MAXJS_VERSION_MINOR, MAXJS_VERSION_PATCH, 0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_DLL
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription",  "max.js - Three.js viewport for 3ds Max"
+            VALUE "FileVersion",      MAXJS_VERSION_STRING
+            VALUE "InternalName",     "maxjs"
+            VALUE "OriginalFilename", "maxjs.gup"
+            VALUE "ProductName",      "max.js"
+            VALUE "ProductVersion",   MAXJS_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

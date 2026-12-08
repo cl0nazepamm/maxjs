@@ -46,6 +46,7 @@
 #include "threejs_gltf.h"
 #include "threejs_probegrid.h"
 #include "maxjs_viewport_stream.h"
+#include "maxjs_version.h"
 #include <iskin.h>
 
 #include <wrl.h>
@@ -1492,7 +1493,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, ULONG fdwReason, LPVOID) {
     return TRUE;
 }
 
-__declspec(dllexport) const TCHAR* LibDescription()   { return MAXJS_NAME; }
+// The Plug-in Manager lists this text as the plugin's description.
+__declspec(dllexport) const TCHAR* LibDescription()   { return MAXJS_NAME _T(" ") _T(MAXJS_VERSION_STRING); }
 __declspec(dllexport) int LibNumberClasses()           { return 21; }
 __declspec(dllexport) ClassDesc* LibClassDesc(int i) {
     switch (i) {

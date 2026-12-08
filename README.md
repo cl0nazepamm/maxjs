@@ -245,7 +245,9 @@ build.bat 2026
 build.bat 2027
 ```
 
-`build.bat` builds `maxjs.gup` and deploys `maxjs_web` unless `MAXJS_SKIP_DEPLOY=1` is set. Restart 3ds Max after replacing the plugin.
+`build.bat` builds `maxjs.gup` and deploys `maxjs_web` unless `MAXJS_SKIP_DEPLOY=1` is set. Restart 3ds Max after replacing the plugin. `maxjs_web` is the `web/` folder without `snapshots/`, `node_modules/` and the npm manifests.
+
+The plugin version is set in one place, `project(... VERSION ...)` in `CMakeLists.txt`. The 3ds Max Plug-in Manager shows it in the plugin's description and `maxjs.gup` carries it in its file properties.
 
 ## Release Packaging
 

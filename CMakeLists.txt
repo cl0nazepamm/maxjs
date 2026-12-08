@@ -6,10 +6,21 @@ cmake_minimum_required(VERSION 3.20)
 set(PLUGIN_NAME "maxjs")
 set(PLUGIN_TYPE "gup")
 
-project(${PLUGIN_NAME} VERSION 0.5.1 LANGUAGES CXX)
+# The plugin version (major.minor.patch) is written here and nowhere else.
+project(${PLUGIN_NAME} VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# ── Version header ───────────────────────────────────────────────
+# maxjs_version.h carries the project version to the Plug-in Manager
+# description (LibDescription) and to the version resource (maxjs_version.rc).
+set(MAXJS_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/maxjs_version.h.in"
+    "${MAXJS_GENERATED_DIR}/maxjs_version.h"
+    @ONLY
+)
 
 # ── Max SDK ──────────────────────────────────────────────────────
 if(NOT DEFINED MAXSDK_PATH)
@@ -47,6 +58,7 @@ endif()
 # ── Includes ─────────────────────────────────────────────────────
 target_include_directories(${PLUGIN_NAME} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${MAXJS_GENERATED_DIR}"
     "${MAXSDK_PATH}/include"
     "${WEBVIEW2_DIR}/include"
 )

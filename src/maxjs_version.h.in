@@ -1,0 +1,9 @@
+#pragma once
+
+// CMake fills this in from the project() version in CMakeLists.txt, the only
+// place the version number is written, and puts the result in the build tree
+// as maxjs_version.h. The plugin sources and maxjs_version.rc include it.
+#define MAXJS_VERSION_MAJOR  @PROJECT_VERSION_MAJOR@
+#define MAXJS_VERSION_MINOR  @PROJECT_VERSION_MINOR@
+#define MAXJS_VERSION_PATCH  @PROJECT_VERSION_PATCH@
+#define MAXJS_VERSION_STRING "@PROJECT_VERSION@"

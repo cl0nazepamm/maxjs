@@ -112,6 +112,7 @@ function createPostFxGlue(deps = {}) {
                     { key: 'expFactor', label: 'Falloff', min: 1, max: 3, step: 0.05 },
                     { key: 'sliceCount', label: 'Slices', min: 1, max: 4, step: 1, integer: true },
                     { key: 'stepCount', label: 'Steps', min: 1, max: 24, step: 1, integer: true },
+                    { key: 'resolutionScale', label: 'Resolution', min: 0.25, max: 1, step: 0.05 },
                     { key: 'temporal', label: 'Temporal Filter', type: 'checkbox' },
                 ],
             },
@@ -660,7 +661,7 @@ function createPostFxGlue(deps = {}) {
         }
 
         const POSTFX_SECTION_DEFAULTS = Object.freeze({
-            ssgi: { radius: 8, thickness: 1.5, aoIntensity: 1.0, giIntensity: 1.5, expFactor: 1.5, sliceCount: 2, stepCount: 8, temporal: false },
+            ssgi: { radius: 8, thickness: 1.5, aoIntensity: 1.0, giIntensity: 1.5, expFactor: 1.5, sliceCount: 2, stepCount: 8, temporal: false, resolutionScale: 1.0 },
             ssr: { quality: 0.45, blurQuality: 2, maxDistance: 0.5, opacity: 0.9, thickness: 0.015, resolutionScale: 1.0 },
             gtao: { samples: 16, radius: 0.5, scale: 2.0, thickness: 1.0, resolutionScale: 1.0 },
             bloom: { strength: 0.4, radius: 0.2, threshold: 0.75, resolutionScale: 0.5 },

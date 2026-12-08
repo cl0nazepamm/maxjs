@@ -591,6 +591,8 @@ export function createMaxJSFxController({
             changed = assignFinite(state.ssgi, 'sliceCount', options.sliceCount) || changed;
             changed = assignFinite(state.ssgi, 'stepCount', options.stepCount) || changed;
             changed = assignBoolean(state.ssgi, 'temporal', options.temporal) || changed;
+            // Resolution is re-applied by the descriptor's per-frame update, so it never rebuilds.
+            assignFinite(state.ssgi, 'resolutionScale', options.resolutionScale);
             if (changed) rebuildPipeline();
             return { ...state.ssgi };
         },

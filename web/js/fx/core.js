@@ -19,9 +19,11 @@ import {
     color,
     convertToTexture,
     diffuseColor,
+    dot,
     float,
     max,
     metalness,
+    mix,
     mrt,
     normalView,
     output,
@@ -29,14 +31,18 @@ import {
     pass,
     positionLocal,
     positionView,
+    positionViewDirection,
     positionWorld,
+    pow,
     roughness,
     sample,
+    saturate,
     screenSize,
     texture,
     triNoise3D,
     uniform,
     unpackRGBToNormal,
+    vec3,
     vec4,
     velocity,
     Fn,
@@ -710,11 +716,20 @@ export function createFxCore({
                 if (d.stage === 'context') d.build(ctx);
             }
 
-            const ssrDielectricReflectivityNode = roughness.oneMinus().mul(0.08).add(float(0.02));
-            const ssrReflectivityNode = max(
-                metalness,
-                ssrDielectricReflectivityNode
-            ).mul(roughness.smoothstep(0.85, 0.75));
+            // SSR's mirror path (stochastic off) weights each reflection by this value
+            // (SSRNode: finalSampleWeight = metalness). A flat 0.02-0.1 for non-metals left
+            // glossy floors and walls with no visible SSR, so use the roughness-limited Schlick
+            // Fresnel the stochastic GGX path applies (F0 0.04): weak head-on, strong at grazing
+            // angles. Metals keep full weight; rough surfaces still fade out. An orthographic
+            // camera views along -Z everywhere (projection w row is 0 0 0 1).
+            const ssrViewDir = mix(positionViewDirection, vec3(0, 0, 1), cameraProjectionMatrix.element(3).w);
+            const ssrNdotV = saturate(dot(normalView, ssrViewDir));
+            const ssrDielectricF0 = float(0.04);
+            const ssrDielectricReflectivityNode = ssrDielectricF0.add(
+                max(roughness.oneMinus(), ssrDielectricF0).sub(ssrDielectricF0).mul(pow(ssrNdotV.oneMinus(), 5))
+            );
+            const ssrReflectivityNode = mix(ssrDielectricReflectivityNode, float(1), metalness)
+                .mul(roughness.smoothstep(0.85, 0.75));
 
             // Scene pass: a scenePass-stage descriptor (toonOutline) may replace
             // the default pass() — outlines + MRT so beauty effects stack on top.

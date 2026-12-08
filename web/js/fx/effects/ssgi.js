@@ -5,6 +5,11 @@ import { ssgi } from 'three/addons/tsl/display/SSGINode.js';
 
 let warnedUnsupported = false;
 
+function ssgiResolutionScale(state) {
+    const value = Number(state?.ssgi?.resolutionScale);
+    return Number.isFinite(value) ? Math.min(1, Math.max(0.25, value)) : 1;
+}
+
 function supportsSsgi(ctx) {
     const renderer = ctx?.renderer;
     if (renderer?.backend?.isWebGPUBackend !== true || typeof renderer.hasFeature !== 'function') return true;
@@ -26,6 +31,10 @@ export default {
         sliceCount: 2,
         stepCount: 8,
         temporal: false,
+        // SSGI's own resolution, stacked on the global post-FX scale like SSR's.
+        // AO/GI are low frequency: 0.5 looks the same on faces at ~1/3 the cost
+        // (SSGINode samples center depth when scaled below 1).
+        resolutionScale: 1.0,
     },
     build(ctx) {
         if (!supportsSsgi(ctx)) {
@@ -46,7 +55,7 @@ export default {
         ssgiPass.giIntensity.value = state.ssgi.giIntensity;
         ssgiPass.expFactor.value = state.ssgi.expFactor;
         ssgiPass.useTemporalFiltering = state.ssgi.temporal;
-        ctx.applyNodeResolutionScale(ssgiPass);
+        ctx.applyNodeResolutionScale(ssgiPass, ssgiResolutionScale(state));
         ctx.pushNode(ssgiPass);
         ctx.setActivePass('ssgi', ssgiPass);
 
@@ -73,6 +82,6 @@ export default {
         pass.giIntensity.value = s.giIntensity;
         pass.expFactor.value = s.expFactor;
         pass.useTemporalFiltering = s.temporal;
-        ctx.applyNodeResolutionScale(pass);
+        ctx.applyNodeResolutionScale(pass, ssgiResolutionScale(ctx.state));
     },
 };

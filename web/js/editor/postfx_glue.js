@@ -1256,9 +1256,11 @@ function createPostFxGlue(deps = {}) {
                 },
             });
 
-            // Brightness / Contrast: CSS canvas filter when PowerShot is off;
-            // post-ISP powershotLinearGrade when PowerShot is on (corrective,
-            // after the imager — exposure stays on the shared PowerShot input).
+            // Brightness / Contrast: graded in the post pipeline's output, after
+            // tone mapping, when PowerShot is off (fx/color_grade.js); post-ISP
+            // powershotLinearGrade when PowerShot is on (corrective, after the
+            // imager — exposure stays on the shared PowerShot input). Both are
+            // the same formula.
             const brightnessSlider = document.getElementById('fx-tonemapping-brightness');
             const brightnessLabel = document.getElementById('fx-tonemapping-brightness-val');
             const contrastSlider = document.getElementById('fx-tonemapping-contrast');

@@ -81,6 +81,7 @@ import { binInRange, geometryFromNodeBinary, typedArrayCanStore } from './scene_
 import { sceneSpace } from './max_basis.js';
 import { beginAsyncPipelineMode, warmRenderPipelines } from './pipeline_warmup.js';
 import { createIrEmitterGate } from './ir_emitters.js';
+import { isColorGradeActive, syncDisplayColorGrade } from './fx/color_grade.js';
 // Optional modules — imported lazily inside Phase 5 once runtimeFeatures
 // declare them. Keep them out of the static import graph so Minimal mode
 // does not pay for what the scene does not use.
@@ -557,7 +558,10 @@ async function registerOptionalModules(features, ctx) {
 
     // Post-FX replay needs the TSL node pipeline. Native WebGPU and TSL_GL
     // share it; snapshot.html / simple WebGL stays post-FX free by design.
-    if (features.renderer_pref !== 'webgl' && features.post_fx?.length) {
+    // Brightness / Contrast is graded in that pipeline's output, so an active
+    // grade loads it even when no effect is exported.
+    const wantsOutputGrade = isColorGradeActive(getSnapshotColorGrade(ctx?.meta?.snapshotUi));
+    if (features.renderer_pref !== 'webgl' && (features.post_fx?.length || wantsOutputGrade)) {
         try {
             const { createSnapshotFx } = await import('./snapshot_fx.js');
             modules.maxjsFx = await createSnapshotFx({
@@ -1014,7 +1018,18 @@ function getSnapshotCoreContrast(snapshotUi) {
     return null;
 }
 
-function applySnapshotCoreLook(snapshotUi, { renderer } = {}) {
+// The exported Brightness / Contrast, from wherever this snapshot's format keeps it.
+function getSnapshotColorGrade(snapshotUi) {
+    return {
+        brightness: getSnapshotCoreBrightness(snapshotUi) ?? 0,
+        contrast: getSnapshotCoreContrast(snapshotUi) ?? 0,
+    };
+}
+
+// postFx: the post-FX module, when one is loaded. It grades Brightness / Contrast in its output
+// stage, as the editor does. Without it (classic WebGL, or a module that failed to load) the
+// same grade is a display filter on the canvas.
+function applySnapshotCoreLook(snapshotUi, { renderer, postFx = null } = {}) {
     if (!snapshotUi || !renderer) return;
 
     const toneMapping = resolveSnapshotToneMapping(snapshotUi.toneMapping);
@@ -1025,19 +1040,10 @@ function applySnapshotCoreLook(snapshotUi, { renderer } = {}) {
 
     const brightness = getSnapshotCoreBrightness(snapshotUi);
     const contrast = getSnapshotCoreContrast(snapshotUi);
-    const canvas = renderer.domElement;
-    if (canvas?.style) {
-        const filters = [];
-        if (Number.isFinite(brightness)) {
-            const amount = Math.max(0, 1 + brightness);
-            if (Math.abs(amount - 1) > 1.0e-6) filters.push(`brightness(${amount})`);
-        }
-        if (Number.isFinite(contrast)) {
-            const amount = Math.max(0, 1 + contrast);
-            if (Math.abs(amount - 1) > 1.0e-6) filters.push(`contrast(${amount})`);
-        }
-        canvas.style.filter = filters.join(' ');
-    }
+    syncDisplayColorGrade(
+        renderer.domElement,
+        postFx?.ownsColorGrade?.() === true ? null : { brightness, contrast },
+    );
 
     renderer.userData ??= {};
     renderer.userData.maxjsSnapshotCoreLook = {
@@ -1074,7 +1080,8 @@ function applySnapshotCameraClip(camera, cameraClip) {
 
 // ─── Phase 7: snapshotUi ───────────────────────────────────────────────
 // Honors the export-critical fields here:
-//   - tone mapping, exposure, and brightness/contrast on the renderer/canvas
+//   - tone mapping and exposure on the renderer; brightness/contrast in the
+//     post-FX output stage (display filter without the node pipeline)
 //   - background: solid viewport color (Display → Background slot)
 //   - envVisible: show environment map on the viewport background (Environment btn)
 //   - basic camera position/target and user clip planes if present
@@ -1098,17 +1105,21 @@ export function applySnapshotSolidBackground(snapshotUi, scene) {
 function applySnapshotUi(snapshotUi, ctx) {
     const { renderer, scene, camera, controls } = ctx;
 
-    applySnapshotCoreLook(snapshotUi, { renderer });
+    applySnapshotCoreLook(snapshotUi, { renderer, postFx: ctx.maxjsFx });
     applySnapshotSolidBackground(snapshotUi, scene);
 
     // Post-FX state replay (WebGPU snapshots only — module registered in
-    // registerOptionalModules when runtimeFeatures.post_fx is non-empty).
-    // Final-stylize stages ride along: fx.powershot is part of fx, the
-    // Shader Lab composition lives at snapshotUi.shaderLab.
+    // registerOptionalModules when runtimeFeatures.post_fx is non-empty or
+    // Brightness / Contrast is set). Final-stylize stages ride along:
+    // fx.powershot is part of fx, the Shader Lab composition lives at
+    // snapshotUi.shaderLab.
     if (ctx.maxjsFx) {
         ctx.maxjsFx.setEnvironmentVisible?.(snapshotUi.envVisible !== false);
         ctx.maxjsFx.setResolutionScale?.(snapshotUi.performance?.postFxScale);
-        ctx.maxjsFx.restoreState?.(snapshotUi.fx ?? {}, { shaderLab: snapshotUi.shaderLab });
+        ctx.maxjsFx.restoreState?.(
+            { ...(snapshotUi.fx ?? {}), colorGrading: getSnapshotColorGrade(snapshotUi) },
+            { shaderLab: snapshotUi.shaderLab },
+        );
     }
 
     // Camera state — minimal subset; full applyStandaloneCameraState is bigger.
@@ -2168,7 +2179,10 @@ export async function boot({ root = '.', canvas, options = {} } = {}) {
         }
         // HDRI import can author renderer exposure; snapshot UI is the final
         // artist look and must win for exported pages.
-        applySnapshotCoreLook(meta.snapshotUi, { renderer });
+        applySnapshotCoreLook(meta.snapshotUi, {
+            renderer,
+            postFx: optionalModules.maxjsFx ?? optionalModules.ssgiFx,
+        });
     }
     // scene.environment lands after the snapshotUi post-FX replay above, so
     // rebuild the FX graph once against the final environment/material state.

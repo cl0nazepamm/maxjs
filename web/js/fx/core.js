@@ -10,10 +10,11 @@
 //   - PS1 vertex snap (material-level, driven by retro.wiggle / shaderlab)
 //   - pixel frame timer
 //   - forced contact-shadow light, toon-mesh cache, deep node disposal
+//   - the Brightness / Contrast output grade (state.colorGrading), applied
+//     after tone mapping in the output quad — see color_grade.js
 //
-// Shader Lab, PowerShot, the clone CPU overlay, and colorGrading (CSS canvas
-// filter) stay in the editor facade — they are final-stylize / CPU concerns,
-// not part of the TSL composite.
+// Shader Lab, PowerShot and the clone CPU overlay stay in the facades — they
+// are final-stylize / CPU concerns, not part of the TSL composite.
 import * as THREE from 'three';
 import {
     color,
@@ -51,6 +52,8 @@ import {
     modelWorldMatrix,
 } from 'three/tsl';
 import { purgeViewportCachesForTarget } from './viewport_registry.js';
+import { isColorGradeActive } from './color_grade.js';
+import { gradedRenderOutput } from './color_grade_node.js';
 
 // Effects safe to run on a path-traced source: pure color-domain folds that
 // need no gbuffer. Everything else (SSGI/SSR/GTAO/DOF/motionBlur/...)
@@ -80,6 +83,9 @@ export function createFxCore({
     supportsTslPostEffects = supportsScreenSpaceEffects,
     isShaderLabEnabled = () => false,
     getResolutionScale = () => 1.0,
+    // True while a final stage that grades its own output (PowerShot, Shader
+    // Lab) consumes this pipeline: the output grade here then passes through.
+    isOutputGradeSuppressed = () => false,
 }) {
     const PipelineCtor = THREE.RenderPipeline || THREE.PostProcessing;
     // Recreated on every clearNodes() — see recreatePostPipeline(). Consumers
@@ -119,6 +125,9 @@ export function createFxCore({
         pixelContrastU: uniform(0),
         pixelSaturationU: uniform(0),
         pixelTimer: uniform(0),
+        // Brightness / Contrast output grade, written by syncOutputGradeUniforms()
+        outputBrightnessU: uniform(0),
+        outputContrastU: uniform(0),
     };
 
     let currentBeauty = null;
@@ -199,6 +208,38 @@ export function createFxCore({
 
     function deactivateAllEffects() {
         for (const d of sorted) d.deactivate?.(ctx);
+    }
+
+    // ── Output grade (Brightness / Contrast) ────────────────────────────
+    // state.colorGrading is graded inside the output quad, on the tone-mapped
+    // image. That puts it in the drawing buffer, so captures, Render to Image
+    // and the host viewport stream carry it. A facade must build the pipeline
+    // while this is active, also when no effect is on.
+
+    function isOutputGradeActive() {
+        return supportsTslPostEffects && isColorGradeActive(state.colorGrading);
+    }
+
+    // Slider moves are uniform writes; only turning the grade on or off changes
+    // the graph. A final stage that grades its own output sets both to zero,
+    // which makes the grade an identity.
+    function syncOutputGradeUniforms() {
+        const passThrough = !isOutputGradeActive() || isOutputGradeSuppressed();
+        uniforms.outputBrightnessU.value = passThrough ? 0 : Number(state.colorGrading.brightness) || 0;
+        uniforms.outputContrastU.value = passThrough ? 0 : Number(state.colorGrading.contrast) || 0;
+    }
+
+    function setPipelineOutput(node) {
+        if (isOutputGradeActive()) {
+            syncOutputGradeUniforms();
+            // The pipeline is new on every rebuild, so this never needs resetting.
+            postProcessing.outputColorTransform = false;
+            postProcessing.outputNode = gradedRenderOutput(
+                node, uniforms.outputBrightnessU, uniforms.outputContrastU);
+        } else {
+            postProcessing.outputNode = node;
+        }
+        postProcessing.needsUpdate = true;
     }
 
     // ── Resolution scaling ──────────────────────────────────────────────
@@ -655,8 +696,7 @@ export function createFxCore({
                     const next = d.build(ctx);
                     if (next != null) currentBeauty = next;
                 }
-                postProcessing.outputNode = ctx.withBeautyAlpha(currentBeauty);
-                postProcessing.needsUpdate = true;
+                setPipelineOutput(ctx.withBeautyAlpha(currentBeauty));
                 return { ok: true, builtAgainstEmptyScene: false };
             }
 
@@ -793,8 +833,7 @@ export function createFxCore({
                 if (next != null) currentBeauty = next;
             }
 
-            postProcessing.outputNode = ctx.withBeautyAlpha(currentBeauty);
-            postProcessing.needsUpdate = true;
+            setPipelineOutput(ctx.withBeautyAlpha(currentBeauty));
 
             // Track whether the scene had any renderables at build time. If
             // zero (cold-start with saved post-FX before any scene sync),
@@ -825,6 +864,7 @@ export function createFxCore({
             if (!isEffectActive(d.id)) continue;
             d.update?.(ctx);
         }
+        syncOutputGradeUniforms();
     }
 
     function updateFrameTimers() {
@@ -852,6 +892,7 @@ export function createFxCore({
         descriptors: sorted,
         isEffectActive,
         anyEffectActive,
+        isOutputGradeActive,
         hasToonMeshes: () => cachedHasToonMeshes,
         computeDerivedState,
         prepareRebuild,

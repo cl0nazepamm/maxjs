@@ -93,6 +93,7 @@ function createPathTracingGlue(deps = {}) {
                 || deps.maxjsFx.isPixelEnabled?.()
                 || deps.maxjsFx.isRetroEnabled?.()
                 || deps.maxjsFx.isPowerShotEnabled?.()
+                || deps.maxjsFx.isColorGradingActive?.()
             );
         }
 

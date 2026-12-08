@@ -19,13 +19,20 @@
 // a single 1.4-range highlight smears into a solid white bar. So we tone map
 // into a [0,1] linear buffer before handing the texture over, and skip the
 // renderer's own output tone mapping on the way out so the curve lands once.
+//
+// Brightness / Contrast (getOutputGrade) grades that tone-mapped image, right
+// after the curve and before Shader Lab stylizes it — the place the grade has
+// in the plain pipeline output too (fx/color_grade.js).
 import * as THREE from 'three';
 import {
     texture as tslTexture,
     toneMapping as toneMappingNode,
     toneMappingExposure,
+    uniform,
     vec4,
 } from 'three/tsl';
+import { isColorGradeActive, normalizeColorGrade } from '../color_grade.js';
+import { linearGradeNode } from '../color_grade_node.js';
 
 export function createShaderLabFinal({
     renderer,
@@ -33,6 +40,7 @@ export function createShaderLabFinal({
     getScaledPostFxSize,
     supportsScreenSpaceEffects = false,
     toneMapInput = true,
+    getOutputGrade = () => null,
 }) {
     let shaderLabInputTarget = null;
     let toneMapTarget = null;
@@ -40,6 +48,9 @@ export function createShaderLabFinal({
     let toneMapMaterial = null;
     let toneMapSourceNode = null;
     let toneMapMode = null;
+    let toneMapGraded = null;
+    const gradeBrightnessU = uniform(0);
+    const gradeContrastU = uniform(0);
     let lastShaderLabFrameTime = 0;
     const drawBufferSize = new THREE.Vector2();
 
@@ -119,17 +130,33 @@ export function createShaderLabFinal({
         toneMapSourceNode.value = source;
 
         // The tone mapping type is a compile-time branch inside ToneMappingNode,
-        // so the material only gets rebuilt when the user changes the mode.
+        // so the material only gets rebuilt when the user changes the mode, or
+        // turns the Brightness / Contrast grade on or off. Slider moves are
+        // uniform writes.
         const mode = renderer.toneMapping ?? THREE.NoToneMapping;
-        if (toneMapMode !== mode) {
+        const grade = normalizeColorGrade(getOutputGrade());
+        const graded = isColorGradeActive(grade);
+        gradeBrightnessU.value = grade.brightness;
+        gradeContrastU.value = grade.contrast;
+        if (toneMapMode !== mode || toneMapGraded !== graded) {
+            const mapped = mode === THREE.NoToneMapping
+                ? vec4(toneMapSourceNode.rgb, 1)
+                : toneMappingNode(mode, toneMappingExposure, vec4(toneMapSourceNode.rgb, 1));
             // "none" still has to land in [0,1] — that is what the display would
             // do anyway, and it keeps ink's per-pass mix(blurred, lifted,
             // intensity * 0.5) off its extrapolating branch above intensity 2.
-            toneMapMaterial.colorNode = mode === THREE.NoToneMapping
-                ? vec4(toneMapSourceNode.rgb.clamp(0, 1), 1)
-                : toneMappingNode(mode, toneMappingExposure, vec4(toneMapSourceNode.rgb, 1));
+            // A graded image can leave [0,1] under any curve, so it is clamped too.
+            if (graded) {
+                toneMapMaterial.colorNode = vec4(
+                    linearGradeNode(mapped.rgb, gradeBrightnessU, gradeContrastU).clamp(0, 1), 1);
+            } else {
+                toneMapMaterial.colorNode = mode === THREE.NoToneMapping
+                    ? vec4(toneMapSourceNode.rgb.clamp(0, 1), 1)
+                    : mapped;
+            }
             toneMapMaterial.needsUpdate = true;
             toneMapMode = mode;
+            toneMapGraded = graded;
         }
 
         return toneMapTarget;
@@ -223,6 +250,7 @@ export function createShaderLabFinal({
             toneMapMaterial = null;
             toneMapSourceNode = null;
             toneMapMode = null;
+            toneMapGraded = null;
             lastShaderLabFrameTime = 0;
         },
     };

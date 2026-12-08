@@ -8,11 +8,12 @@
 //     @basementstudio/shader-lab from esm.sh — needs network; falls back to
 //     no-FX gracefully when offline)
 // Editor-only concerns that never replay here: clone overlay, UI setters.
-// colorGrading flows through applySnapshotCoreLook in snapshot_boot.js,
-// except when PowerShot is active (it grades its own output, matching the
-// editor's syncCanvasColorGrading behavior).
+// colorGrading (Brightness / Contrast) is graded by the core output stage,
+// exactly as in the editor; PowerShot grades its own output instead and
+// Shader Lab's input stage grades for it (fx/color_grade.js).
 import * as THREE from 'three';
 import { createFxCore } from './fx/core.js';
+import { normalizeColorGrade } from './fx/color_grade.js';
 import { loadEffects } from './fx/loader.js';
 
 // post_fx ids that are not TSL composite descriptors. 'clone' is a CPU
@@ -57,6 +58,7 @@ export async function createSnapshotFx({
         freezeNoise: false,
     });
     state.powershot = { ...powerShotDefaults };
+    state.colorGrading = { brightness: 0, contrast: 0 };
 
     let mainLight = null;
     let envVisible = environmentVisible !== false;
@@ -80,6 +82,9 @@ export async function createSnapshotFx({
         supportsScreenSpaceEffects,
         isShaderLabEnabled,
         getResolutionScale: () => resolutionScale,
+        // Same rule as the editor facade: PowerShot grades its own output,
+        // Shader Lab's input stage grades for it.
+        isOutputGradeSuppressed: () => !!powerShotFinal?.isActive() || !!shaderLabFinal?.hasPassEnabled(),
     });
 
     // Final-stylize stages — same shared modules the editor facade uses.
@@ -133,6 +138,7 @@ export async function createSnapshotFx({
                 getShaderLabFx: () => shaderLabFx,
                 getScaledPostFxSize: core.getScaledPostFxSize,
                 supportsScreenSpaceEffects,
+                getOutputGrade: () => state.colorGrading,
             });
         } catch (error) {
             console.warn('[snapshot_fx] Shader Lab module init failed', error);
@@ -178,9 +184,12 @@ export async function createSnapshotFx({
     }
 
     function hasPipelineEffectEnabled() {
-        // PowerShot wraps the post pipeline output, so it forces a (possibly
-        // bare scene-pass) pipeline build — identical to the editor facade.
-        return core.anyEffectActive() || !!powerShotFinal?.isActive();
+        // PowerShot wraps the post pipeline output, and Brightness / Contrast
+        // is graded in it, so either forces a (possibly bare scene-pass)
+        // pipeline build — identical to the editor facade.
+        return core.anyEffectActive()
+            || core.isOutputGradeActive()
+            || !!powerShotFinal?.isActive();
     }
 
     function topologySignature() {
@@ -197,18 +206,9 @@ export async function createSnapshotFx({
             ['mode', String(state.powershot?.mode ?? 'digital')],
             ['preset', String(state.powershot?.preset ?? 'powershot')],
         ]]);
+        // The grade enters or leaves the output graph; its values are uniforms.
+        topology.push(['colorGrading', core.isOutputGradeActive()]);
         return JSON.stringify(topology);
-    }
-
-    // The editor clears the CSS colorGrading filter while PowerShot is active
-    // (PowerShot grades its own output). applySnapshotCoreLook may have set
-    // the filter from fx.colorGrading before we got here.
-    function syncCanvasFilterForPowerShot() {
-        const canvas = renderer?.domElement;
-        if (!canvas?.style) return;
-        if (powerShotFinal?.isActive() && canvas.style.filter) {
-            canvas.style.filter = '';
-        }
     }
 
     function rebuild() {
@@ -216,11 +216,9 @@ export async function createSnapshotFx({
         if (!hasPipelineEffectEnabled()) {
             pipelineReady = false;
             core.teardownPipeline();
-            syncCanvasFilterForPowerShot();
             return;
         }
         core.clearNodes();
-        syncCanvasFilterForPowerShot();
         const result = core.buildPipeline();
         if (result.ok) {
             pipelineReady = true;
@@ -274,6 +272,7 @@ export async function createSnapshotFx({
                 ...(fx?.powershot && typeof fx.powershot === 'object' ? fx.powershot : {}),
             };
             if (powerShotFinal?.hasPipeline()) powerShotFinal.syncPipeline();
+            state.colorGrading = normalizeColorGrade(fx?.colorGrading);
 
             const shaderLabState = extras?.shaderLab;
             if (shaderLabFx && shaderLabState && typeof shaderLabState === 'object') {
@@ -294,8 +293,15 @@ export async function createSnapshotFx({
             else {
                 core.syncSharedSceneEffects();
                 if (pipelineReady) core.updatePerFrame();
-                syncCanvasFilterForPowerShot();
             }
+        },
+
+        /**
+         * True when this pipeline grades Brightness / Contrast itself. The
+         * boot code then leaves the display-filter fallback off.
+         */
+        ownsColorGrade() {
+            return supportsScreenSpaceEffects;
         },
 
         /** Editor's environmentVisible flag (HDRI shown as backdrop). */
@@ -393,7 +399,6 @@ export async function createSnapshotFx({
                 refreshOutputSize();
             }
             core.updateFrameTimers();
-            syncCanvasFilterForPowerShot();
 
             const shaderLabActive = !!shaderLabFinal?.hasPassEnabled();
 

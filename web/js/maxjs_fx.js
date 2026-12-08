@@ -3,12 +3,15 @@
 // registry shared 1:1 with the standalone snapshot viewer — see
 // docs/POST_FX_UNIFIED_PLAN.md). This file keeps the editor-only concerns:
 // state + setters, Shader Lab and PowerShot final-stylize passes, the clone
-// CPU blob tracker, CSS colorGrading, and renderer-output/resize tracking.
+// CPU blob tracker, and renderer-output/resize tracking. colorGrading
+// (Brightness / Contrast) is state here and a stage of the core output:
+// fx/core.js grades it after tone mapping, see fx/color_grade.js.
 import * as THREE from 'three';
 import { uniform, vec3 } from 'three/tsl';
 import { createPowerShotFinal, normalizePowerShotPreset, powerShotPresetUiDefaults, listPowerShotPresets, normalizePowerShotFilmStock, powerShotFilmStockUiDefaults, listPowerShotFilmStocks, normalizePowerShotInfraredPreset, powerShotInfraredPresetUiDefaults, listPowerShotInfraredPresets, powerShotNightshotUiDefaults } from './fx/final/powershot.js';
 import { createShaderLabFinal } from './fx/final/shaderlab.js';
 import { createFxCore } from './fx/core.js';
+import { isColorGradeActive, syncDisplayColorGrade } from './fx/color_grade.js';
 import { createBlobTracker } from './blob_tracker.js';
 import { ALL } from './fx/registry.js';
 import { syncRetroUniforms } from './fx/effects/retro.js';
@@ -43,9 +46,6 @@ export function createMaxJSFxController({
     const hiddenBackgroundGU = uniform(hiddenBackground.g);
     const hiddenBackgroundBU = uniform(hiddenBackground.b);
     const hiddenBackgroundNode = vec3(hiddenBackgroundRU, hiddenBackgroundGU, hiddenBackgroundBU);
-
-    const colorGradingBrightnessU = uniform(0);
-    const colorGradingContrastU = uniform(0);
 
     // Effect state — defaults are sourced from each descriptor (single source
     // of truth shared with the snapshot viewer). powershot / clone /
@@ -164,6 +164,9 @@ export function createMaxJSFxController({
         supportsTslPostEffects,
         isShaderLabEnabled,
         getResolutionScale: () => postFxResolutionScale,
+        // PowerShot grades its own output (state.powershot brightness /
+        // contrast); Shader Lab's input stage grades for it.
+        isOutputGradeSuppressed: () => powerShotFinal.isActive() || shaderLabFinal.hasPassEnabled(),
     });
     // NEVER cache core.postProcessing: the instance is replaced on every
     // pipeline rebuild (see fx/core recreatePostPipeline) — a cached copy
@@ -175,6 +178,7 @@ export function createMaxJSFxController({
         getShaderLabFx: () => activeShaderLabFx,
         getScaledPostFxSize: core.getScaledPostFxSize,
         supportsScreenSpaceEffects,
+        getOutputGrade: () => state.colorGrading,
     });
     // Solar Flares sun: prefer a light a layer tagged for the flare, then any
     // directional light that actually contributes (the muted viewer rig sits
@@ -268,13 +272,11 @@ export function createMaxJSFxController({
         onError(`${prefix}: ${lastError}`);
     }
 
-    function hasColorGradingEnabled() {
-        return Math.abs(state.colorGrading.brightness || 0) > 1.0e-6
-            || Math.abs(state.colorGrading.contrast || 0) > 1.0e-6;
-    }
-
+    // Brightness / Contrast is graded in the core pipeline's output quad, so an
+    // active grade builds the pipeline even when no effect is on.
     function hasPipelineEffectEnabled() {
         return core.anyEffectActive()
+            || core.isOutputGradeActive()
             || powerShotFinal.isActive()
             || (!!core.ctx.pathTracedColor && shaderLabFinal.hasPassEnabled());
     }
@@ -291,18 +293,15 @@ export function createMaxJSFxController({
         renderer.render(scene, camera);
     }
 
-    function syncCanvasColorGrading() {
-        const canvas = renderer?.domElement;
-        if (!canvas?.style) return;
-
-        if (!hasColorGradingEnabled() || powerShotFinal.isActive()) {
-            canvas.style.filter = '';
-            return;
-        }
-
-        const brightness = Math.max(0, 1 + (state.colorGrading.brightness || 0));
-        const contrast = Math.max(0, 1 + (state.colorGrading.contrast || 0));
-        canvas.style.filter = `brightness(${brightness}) contrast(${contrast})`;
+    // A renderer without the node pipeline (WGL2) cannot grade in its output
+    // stage: it gets the same grade as a display filter on the canvas element,
+    // which captures and the host viewport stream do not carry. Node renderers
+    // never use the filter; this also removes one left by an older session.
+    function syncDisplayColorGradeFallback() {
+        syncDisplayColorGrade(
+            renderer?.domElement,
+            supportsTslPostEffects ? null : state.colorGrading,
+        );
     }
 
     function snapshotState() {
@@ -334,8 +333,6 @@ export function createMaxJSFxController({
             state.clone.color = [...fx.clone.color];
         }
         syncHiddenBackgroundUniforms();
-        colorGradingBrightnessU.value = state.colorGrading.brightness;
-        colorGradingContrastU.value = state.colorGrading.contrast;
         core.cleanupUnsupportedRealtimeResources();
         rebuildPipeline();
         return snapshotState();
@@ -462,15 +459,15 @@ export function createMaxJSFxController({
     function rebuildPipeline() {
         core.prepareRebuild();
 
+        syncDisplayColorGradeFallback();
+
         if (!hasPipelineEffectEnabled() || !available) {
             pipelineReady = false;
             core.teardownPipeline();
-            syncCanvasColorGrading();
             return;
         }
 
         core.clearNodes();
-        syncCanvasColorGrading();
 
         const result = core.buildPipeline();
         if (result.ok) {
@@ -1132,16 +1129,25 @@ export function createMaxJSFxController({
         getColorGrading() {
             return { ...state.colorGrading };
         },
+        // True while Brightness / Contrast is graded by the post pipeline
+        // (PowerShot's own brightness / contrast is part of PowerShot instead).
+        isColorGradingActive() {
+            return core.isOutputGradeActive();
+        },
         setColorGrading(options = {}) {
-            if (powerShotFinal.isActive()) {
-                syncCanvasColorGrading();
-                return { ...state.colorGrading };
-            }
+            // While PowerShot is active the sliders drive its own grade
+            // (setPowerShotOptions); these values are the ones without it.
+            if (powerShotFinal.isActive()) return { ...state.colorGrading };
+            const wasActive = isColorGradeActive(state.colorGrading);
             assignFinite(state.colorGrading, 'brightness', options.brightness);
             assignFinite(state.colorGrading, 'contrast', options.contrast);
-            colorGradingBrightnessU.value = state.colorGrading.brightness;
-            colorGradingContrastU.value = state.colorGrading.contrast;
-            syncCanvasColorGrading();
+            if (isColorGradeActive(state.colorGrading) !== wasActive) {
+                // The grade enters or leaves the output graph. A value change
+                // alone is a uniform write, done by the core every frame.
+                rebuildPipeline();
+            } else {
+                syncDisplayColorGradeFallback();
+            }
             return { ...state.colorGrading };
         },
 
@@ -1343,7 +1349,6 @@ export function createMaxJSFxController({
 
         render() {
             flushPendingPipelineUpdates();
-            syncCanvasColorGrading();
             // Pixel-grain timer (procedural animation)
             core.updateFrameTimers();
 

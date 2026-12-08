@@ -1147,28 +1147,6 @@ function createPostFxGlue(deps = {}) {
                         </div>
                         ${cloneSectionsHtml}
                     </section>
-                    <section class="fx-section collapsed" data-fx-section="ascii">
-                        <div class="fx-section-header">
-                            <div class="fx-section-title">ASCII</div>
-                            <button class="fx-toggle" type="button" id="fx-toggle-ascii">Off</button>
-                        </div>
-                        <div class="fx-grid">
-                            <label class="fx-control" for="fx-clone-ascii-resolution">
-                                <div class="fx-control-head"><span>Resolution</span><span class="fx-value" id="fx-clone-ascii-resolution-val">0.15</span></div>
-                                <input class="fx-range" id="fx-clone-ascii-resolution" type="range" min="0.05" max="0.5" step="0.01" value="0.15">
-                            </label>
-                            <label class="fx-control" for="fx-clone-ascii-color">
-                                <div class="fx-control-head"><span>Color</span></div>
-                                <select id="fx-clone-ascii-color" style="background:rgba(255,255,255,0.05);color:#aaa;border:1px solid rgba(255,255,255,0.08);border-radius:0;padding:3px 6px;font:10px 'Segoe UI',system-ui,sans-serif;width:100%;outline:none;cursor:pointer">
-                                    <option value="white" selected>White</option>
-                                    <option value="green">Green</option>
-                                    <option value="amber">Amber</option>
-                                </select>
-                            </label>
-                            <label class="fx-check" for="fx-clone-ascii-invert"><span>Invert</span><input id="fx-clone-ascii-invert" type="checkbox"></label>
-                        </div>
-                        <div class="fx-note">Full takeover — disables all other post-FX.</div>
-                    </section>
                 </div>
             `;
 
@@ -1199,8 +1177,6 @@ function createPostFxGlue(deps = {}) {
                 deps.maxjsFx.setCloneOptions({ threshold: 0.53, blurRadius: 0, minBlobSize: 0, opacity: 1.0, gridDensity: 0, smoothing: 0.75, invert: false, source: 'luma' });
                 deps.maxjsFx.setColorGrading({ brightness: 0, contrast: 0 });
                 syncPathTracingDofFromPostFx();
-                if (deps.asciiActive) deps.exitAsciiMode();
-                deps.asciiSettings = { resolution: 0.15, color: 'white', invert: false };
                 deps.performanceSettings = { ...deps.PERFORMANCE_DEFAULTS };
                 deps.cameraClip.near = null;
                 deps.cameraClip.far = null;
@@ -1752,45 +1728,6 @@ function createPostFxGlue(deps = {}) {
                     },
                 });
 
-                // ASCII controls
-                const asciiToggle = document.getElementById('fx-toggle-ascii');
-                const asciiResSlider = document.getElementById('fx-clone-ascii-resolution');
-                const asciiResVal = document.getElementById('fx-clone-ascii-resolution-val');
-                const asciiColorSelect = document.getElementById('fx-clone-ascii-color');
-                const asciiInvertCheck = document.getElementById('fx-clone-ascii-invert');
-                asciiToggle.onclick = () => {
-                    if (deps.asciiActive) deps.exitAsciiMode(); else if (!deps.enterAsciiMode()) return;
-                    asciiToggle.textContent = deps.asciiActive ? 'On' : 'Off';
-                    asciiToggle.classList.toggle('active', deps.asciiActive);
-                    syncPostFxPanel(true);
-                };
-                asciiResSlider.oninput = () => {
-                    deps.asciiSettings.resolution = Number(asciiResSlider.value);
-                    asciiResVal.textContent = deps.asciiSettings.resolution.toFixed(2);
-                    if (deps.asciiActive) deps.rebuildAsciiEffect();
-                };
-                asciiResSlider.onchange = () => savePostFxState();
-                bindRangeReset(asciiResSlider, {
-                    defaultValue: 0.15,
-                    apply: (v) => {
-                        deps.asciiSettings.resolution = v;
-                        asciiResSlider.value = String(v);
-                        asciiResVal.textContent = v.toFixed(2);
-                        if (deps.asciiActive) deps.rebuildAsciiEffect();
-                        savePostFxState();
-                    },
-                });
-                asciiColorSelect.onchange = () => {
-                    deps.asciiSettings.color = asciiColorSelect.value;
-                    if (deps.asciiActive) deps.rebuildAsciiEffect();
-                    savePostFxState();
-                };
-                asciiInvertCheck.onchange = () => {
-                    deps.asciiSettings.invert = asciiInvertCheck.checked;
-                    if (deps.asciiActive) deps.rebuildAsciiEffect();
-                    savePostFxState();
-                };
-
                 syncClonePanelFn = () => {
                     const canSyncInput = (input) => !!input && document.activeElement !== input;
                     const s = deps.maxjsFx.getState().clone;
@@ -1806,7 +1743,6 @@ function createPostFxGlue(deps = {}) {
                     if (canSyncInput(invertCheck)) invertCheck.checked = !!s.invert;
                     const retro = deps.maxjsFx.getState().retro;
                     const supportsPostStack = deps.maxjsFx.supportsScreenSpaceEffects();
-                    const asciiBlockedByShaderLab = !!deps.shaderLabFx?.isEnabled?.();
                     if (wobbleSection) wobbleSection.hidden = !supportsPostStack;
                     wobbleToggle.textContent = retro.wiggle ? 'On' : 'Off';
                     wobbleToggle.classList.toggle('active', retro.wiggle);
@@ -1814,16 +1750,6 @@ function createPostFxGlue(deps = {}) {
                     snapGridSlider.disabled = !supportsPostStack;
                     if (canSyncInput(snapGridSlider)) snapGridSlider.value = retro.affineDistortion;
                     snapGridVal.textContent = retro.affineDistortion.toFixed(1);
-                    asciiToggle.textContent = deps.asciiActive ? 'On' : 'Off';
-                    asciiToggle.classList.toggle('active', deps.asciiActive);
-                    asciiToggle.disabled = asciiBlockedByShaderLab;
-                    asciiResSlider.disabled = asciiBlockedByShaderLab;
-                    asciiColorSelect.disabled = asciiBlockedByShaderLab;
-                    asciiInvertCheck.disabled = asciiBlockedByShaderLab;
-                    if (canSyncInput(asciiResSlider)) asciiResSlider.value = deps.asciiSettings.resolution;
-                    asciiResVal.textContent = deps.asciiSettings.resolution.toFixed(2);
-                    if (canSyncInput(asciiColorSelect)) asciiColorSelect.value = deps.asciiSettings.color;
-                    if (canSyncInput(asciiInvertCheck)) asciiInvertCheck.checked = deps.asciiSettings.invert;
                 };
                 syncClonePanelFn();
             }
@@ -2161,7 +2087,6 @@ function createPostFxGlue(deps = {}) {
         // brings the effect back (same UX as ssgi effects being sticky).
         window.addEventListener('maxjs-shader-lab-state', () => {
             const shaderLabEnabled = deps.shaderLabFx.isEnabled();
-            if (shaderLabEnabled && deps.asciiActive) deps.exitAsciiMode();
             deps.updateShaderLabEnabled(shaderLabEnabled);
             syncPostFxPanel(true, { persist: false });
         });
@@ -2270,14 +2195,6 @@ function createPostFxGlue(deps = {}) {
                 syncPathTracingDofFromPostFx();
                 if (saved.webglBasicFx) {
                     deps.webglBasicFx.restoreState?.(saved.webglBasicFx);
-                }
-
-                // ASCII restore
-                if (saved.ascii) {
-                    if (Number.isFinite(saved.ascii.resolution)) deps.asciiSettings.resolution = saved.ascii.resolution;
-                    if (saved.ascii.color) deps.asciiSettings.color = saved.ascii.color;
-                    if (typeof saved.ascii.invert === 'boolean') deps.asciiSettings.invert = saved.ascii.invert;
-                    if (saved.ascii.enabled && !saved.shaderLab?.enabled) deps.enterAsciiMode();
                 }
 
                 // Shader Lab restore (config + autoApply + enabled) —

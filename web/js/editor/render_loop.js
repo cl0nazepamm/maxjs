@@ -142,8 +142,6 @@ function createRenderLoop(deps = {}) {
                         // and it owns its own fallback if the trace render fails.
                         deps.renderPathTracingLiveFrame();
                     }
-                } else if (deps.asciiActive && deps.asciiEffect) {
-                    deps.asciiEffect.render(deps.scene, deps.camera);
                 } else if (deps.xrRuntime.shouldBypassPostFx) {
                     // Reduce brightness for headset sessions (no post-fx tone mapping)
                     const savedExposure = deps.renderer.toneMappingExposure;

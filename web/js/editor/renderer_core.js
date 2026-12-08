@@ -88,10 +88,6 @@ function createRendererCore(deps = {}) {
                 if (resizeBuffers) deps.renderer.setSize(rect.width, rect.height);
                 applyFrameElementStyle(deps.renderer.domElement, rect);
             }
-            if (deps.asciiEffect?.domElement) {
-                deps.asciiEffect.setSize(rect.width, rect.height);
-                applyFrameElementStyle(deps.asciiEffect.domElement, rect);
-            }
             if (deps.blobOverlayCvs) {
                 if (deps.blobOverlayCvs.width !== rect.width) deps.blobOverlayCvs.width = rect.width;
                 if (deps.blobOverlayCvs.height !== rect.height) deps.blobOverlayCvs.height = rect.height;

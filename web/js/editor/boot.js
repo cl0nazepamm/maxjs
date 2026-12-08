@@ -272,7 +272,6 @@
             get renderOutputSettings() { return renderOutputSettings; },
             get safeFrameEnabled() { return safeFrameEnabled; },
             get camera() { return camera; },
-            get asciiEffect() { return asciiEffect; },
             get blobOverlayCvs() { return blobOverlayCvs; },
             get compositionOverlay() { return compositionOverlay; },
             get maxjsFx() { return maxjsFx; },
@@ -674,10 +673,6 @@
             blobOverlayCvs.height = rect.height;
             applyFrameElementStyle(blobOverlayCvs, rect);
             compositionOverlay?.resize(rect);
-            if (asciiActive && asciiEffect) {
-                asciiEffect.setSize(rect.width, rect.height);
-                applyFrameElementStyle(asciiEffect.domElement, rect);
-            }
         });
 
         function createSolidTexture(r, g, b, a = 255) {
@@ -2015,17 +2010,11 @@
         lightLinkingRef = lightLinking;
         setDefaultLightsVisible(true);
 
-        let asciiActive = false;
-        let asciiEffect = null;
-        let asciiSettings = { resolution: 0.15, color: 'white', invert: false };
         let postPanelVisible = false;
         let _layerManagerRef = null;
         let _projectRuntimeRef = null;
 
         const panelsMisc = createPanelsMisc({
-            applyFrameElementStyle,
-            getViewportFrameRect,
-            syncPostFxPanel: (...args) => syncPostFxPanel(...args),
             syncCameraLockButtonUi,
             syncCameraControlAvailability,
             applyLocalHDRIToScene,
@@ -2081,12 +2070,6 @@
             get lightHelpersVisible() { return lightHelpersVisible; },
             get postPanelVisible() { return postPanelVisible; },
             set postPanelVisible(value) { postPanelVisible = value; },
-            get asciiActive() { return asciiActive; },
-            set asciiActive(value) { asciiActive = value; },
-            get asciiEffect() { return asciiEffect; },
-            set asciiEffect(value) { asciiEffect = value; },
-            get asciiSettings() { return asciiSettings; },
-            set asciiSettings(value) { asciiSettings = value; },
             isLocalHdriActive: (...args) => isLocalHdriActive(...args),
         });
         const {
@@ -2095,9 +2078,6 @@
             syncAudioMuteButtonUi,
             syncBackgroundColorSlot,
             syncEnvButtonUi,
-            enterAsciiMode,
-            exitAsciiMode,
-            rebuildAsciiEffect,
             serializeStudioState,
             saveStudioState,
             restoreStudioState,
@@ -2226,8 +2206,6 @@
             computeVisibleSceneBounds,
             disposeMaxInstanceBuckets,
             disposeFlattenedGroups,
-            enterAsciiMode,
-            exitAsciiMode,
             getEffectivePixelRatio,
             getEffectivePostFxResolutionScale,
             getLightProbeSettings,
@@ -2242,7 +2220,6 @@
             isLocalHdriActive,
             loadLocalHDRIFile,
             maxjsDebugWarn,
-            rebuildAsciiEffect,
             refreshLightProbeFromCurrentHDRI,
             reportBridgeError,
             setBackgroundColor,
@@ -2266,9 +2243,6 @@
             postPanel,
             rightDock,
             get _projectRuntimeRef() { return _projectRuntimeRef; },
-            get asciiActive() { return asciiActive; },
-            get asciiSettings() { return asciiSettings; },
-            set asciiSettings(value) { asciiSettings = value; },
             get camera() { return camera; },
             get cameraClip() { return cameraClip; },
             get camLock() { return camLock; },
@@ -2370,7 +2344,6 @@
                     flattenGroups: performanceSettings.flattenGroups === true,
                 },
                 cameraClip: { near: cameraClip.near, far: cameraClip.far },
-                ascii: { enabled: asciiActive, ...asciiSettings },
                 shaderLab: getShaderLabSnapshot(),
                 studio: lightLinking.hasPortableState() ? serializeStudioState() : null,
                 bake: serializeBakeState(),
@@ -2549,8 +2522,6 @@
             get pathTracingFx() { return pathTracingFx; },
             get pathTracingRasterWarmupFrames() { return pathTracingRasterWarmupFrames; },
             set pathTracingRasterWarmupFrames(value) { pathTracingRasterWarmupFrames = value; },
-            get asciiActive() { return asciiActive; },
-            get asciiEffect() { return asciiEffect; },
             get lightHandleMap() { return lightHandleMap; },
             get isPathTracingMode() { return isPathTracingMode; },
             get blobOverlayCtx() { return blobOverlayCtx; },

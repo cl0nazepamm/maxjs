@@ -1,5 +1,4 @@
-// panels_misc.js - editor rail buttons, panel visibility, ascii, and studio persistence glue.
-import { AsciiEffect } from 'three/addons/effects/AsciiEffect.js';
+// panels_misc.js - editor rail buttons, panel visibility, and studio persistence glue.
 import { createCanvasPanel } from '../canvas_panel.js';
 import { createShaderLabPanel } from '../shader_lab_panel.js';
 import { getHostProfile } from '../host_profile.js';
@@ -28,71 +27,6 @@ function createPanelsMisc(deps = {}) {
             button.setAttribute('aria-label', label);
         }
 
-
-        // ── ASCII Effect (full takeover) ──
-        let asciiPreFxSnapshot = null;
-        const ASCII_COLORS = { white: '#fff', green: '#0f0', amber: '#ffb000' };
-        const ASCII_CHARS = ' .:-=+*#%@';
-
-        function enterAsciiMode() {
-            if (deps.asciiActive) return true;
-            if (deps.shaderLabFx?.isEnabled?.()) {
-                deps.perfHud?.setStatus?.('max.js - ASCII unavailable while Shader Lab is active');
-                deps.syncPostFxPanel(true);
-                return false;
-            }
-            asciiPreFxSnapshot = {
-                ssgi: deps.maxjsFx.isEnabled(), ssr: deps.maxjsFx.isSSREnabled(), gtao: deps.maxjsFx.isGTAOEnabled(),
-                bloom: deps.maxjsFx.isBloomEnabled(), toonOutline: deps.maxjsFx.isToonOutlineEnabled(),
-                motionBlur: deps.maxjsFx.isMotionBlurEnabled(), traa: deps.maxjsFx.isTRAAEnabled(),
-                contactShadow: deps.maxjsFx.isContactShadowEnabled(), retro: deps.maxjsFx.isRetroEnabled(),
-                volumetric: deps.maxjsFx.isVolumetricEnabled(), pixel: deps.maxjsFx.isPixelEnabled(),
-                powershot: deps.maxjsFx.isPowerShotEnabled(),
-            };
-            deps.maxjsFx.setEnabled(false); deps.maxjsFx.setSSREnabled(false); deps.maxjsFx.setGTAOEnabled(false);
-            deps.maxjsFx.setBloomEnabled(false); deps.maxjsFx.setToonOutlineEnabled(false);
-            deps.maxjsFx.setMotionBlurEnabled(false); deps.maxjsFx.setTRAAEnabled(false);
-            deps.maxjsFx.setContactShadowEnabled(false); deps.maxjsFx.setRetroEnabled(false);
-            deps.maxjsFx.setVolumetricEnabled(false); deps.maxjsFx.setPixelEnabled(false);
-            deps.maxjsFx.setPowerShotEnabled(false);
-            rebuildAsciiEffect();
-            deps.asciiActive = true;
-            deps.renderer.domElement.style.display = 'none';
-            document.querySelector('.sidepanel-body')?.classList.add('ascii-takeover');
-            return true;
-        }
-
-        function exitAsciiMode() {
-            if (!deps.asciiActive) return;
-            deps.asciiActive = false;
-            if (deps.asciiEffect) { deps.asciiEffect.domElement.remove(); deps.asciiEffect = null; }
-            deps.renderer.domElement.style.display = '';
-            document.querySelector('.sidepanel-body')?.classList.remove('ascii-takeover');
-            if (asciiPreFxSnapshot) {
-                const s = asciiPreFxSnapshot;
-                deps.maxjsFx.setGTAOEnabled(s.gtao); deps.maxjsFx.setEnabled(s.ssgi);
-                deps.maxjsFx.setSSREnabled(s.ssr); deps.maxjsFx.setBloomEnabled(s.bloom);
-                deps.maxjsFx.setToonOutlineEnabled(s.toonOutline); deps.maxjsFx.setMotionBlurEnabled(s.motionBlur);
-                deps.maxjsFx.setTRAAEnabled(s.traa); deps.maxjsFx.setContactShadowEnabled(s.contactShadow);
-                deps.maxjsFx.setRetroEnabled(s.retro); deps.maxjsFx.setVolumetricEnabled(s.volumetric);
-                deps.maxjsFx.setPixelEnabled(s.pixel); deps.maxjsFx.setPowerShotEnabled(s.powershot);
-                asciiPreFxSnapshot = null;
-            }
-            deps.syncPostFxPanel(true);
-        }
-
-        function rebuildAsciiEffect() {
-            if (deps.asciiEffect) deps.asciiEffect.domElement.remove();
-            deps.asciiEffect = new AsciiEffect(deps.renderer, ASCII_CHARS, {
-                invert: deps.asciiSettings.invert, resolution: deps.asciiSettings.resolution,
-            });
-            const rect = deps.getViewportFrameRect();
-            deps.asciiEffect.setSize(rect.width, rect.height);
-            deps.asciiEffect.domElement.style.cssText = 'position:absolute;inset:0;z-index:1;color:' +
-                (ASCII_COLORS[deps.asciiSettings.color] || '#fff') + ';background:#000;overflow:hidden';
-            deps.applyFrameElementStyle(deps.asciiEffect.domElement, rect);
-            document.body.appendChild(deps.asciiEffect.domElement);
-        }
 
         // ── Studio State Persistence ────────────────────────
         let studioPersistTimer = 0;
@@ -983,9 +917,6 @@ function createPanelsMisc(deps = {}) {
             syncAudioMuteButtonUi,
             syncBackgroundColorSlot,
             syncEnvButtonUi,
-            enterAsciiMode,
-            exitAsciiMode,
-            rebuildAsciiEffect,
             serializeStudioState,
             applyStudioState,
             saveLegacyStudioStateFallback,

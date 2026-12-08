@@ -717,10 +717,6 @@ body.light-mode .dock-drag-handle.dragging::after { background: rgba(0, 0, 0, 0.
     content: '+';
     color: #777;
 }
-.sidepanel-body.ascii-takeover .fx-section:not([data-fx-section="clone"]):not([data-fx-section="ascii"]) {
-    opacity: 0.25;
-    pointer-events: none;
-}
 .fx-section.disabled-by-other {
     opacity: 0.45;
 }

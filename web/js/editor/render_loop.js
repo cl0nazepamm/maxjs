@@ -179,7 +179,7 @@ function createRenderLoop(deps = {}) {
             if (deps.maxjsFx.isCloneEnabled() && !deps.renderToImageActive) {
                 deps.maxjsFx.drawBlobOverlay(deps.blobOverlayCtx, deps.blobOverlayCvs.width, deps.blobOverlayCvs.height);
             } else if (deps.blobOverlayCtx) {
-                deps.blobOverlayCtx.clearRect(0, 0, deps.blobOverlayCvs.width, deps.blobOverlayCvs.height);
+                deps.maxjsFx.clearBlobOverlay(deps.blobOverlayCtx, deps.blobOverlayCvs.width, deps.blobOverlayCvs.height);
             }
             if (deps.renderToImageActive && deps.pendingRenderToImage) {
                 const nowMs = performance.now();

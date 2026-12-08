@@ -91,16 +91,13 @@ using namespace Microsoft::WRL;
 #define WM_FAST_FLUSH             (WM_USER + 2)
 #define WM_KILL_PANEL             (WM_USER + 3)
 #define WM_SYNC_TICK              (WM_USER + 4)
-#define WM_AS_TICK                (WM_USER + 5)
 #define WM_PLAYBACK_FLUSH         (WM_USER + 6)
 #define WM_EXPORT_SNAPSHOT        (WM_USER + 7)
 #define WM_RENDER_SEQUENCE_STEP   (WM_USER + 8)
 #define WM_REFRESH_INSTANCES      (WM_USER + 10)
 #define WM_VIEWPORT_FRAME         (WM_USER + 11)
 #define SETUP_TIMER_ID            2
-#define AS_TIMER_ID               3
 #define RENDER_SEQUENCE_TIMER_ID  4
-#define AS_INTERVAL_MS            66   // ~15fps ActiveShade
 
 extern HINSTANCE hInstance;
 HINSTANCE hInstance = nullptr;
@@ -114,16 +111,11 @@ static int g_pathTracingBounces = 8;
 static float g_pathTracingGIClamp = 10.0f;
 static bool g_pathTracingFreezeSync = false;
 
-// Forward — used by renderer's ActiveShade
+// Forward — defined after the panel class
 static void TogglePanel();
 static void KillPanel();
 static void RequestGlobalPanelKill();
-void ToggleMaxJSPanel(); // defined after class
-void StartMaxJSActiveShade(Bitmap* target); // defined after class
-void StopMaxJSActiveShade(); // defined after class
-HWND GetMaxJSWebViewHWND(); // defined after class
-void ReparentMaxJSPanel(HWND newParent); // defined after class
-void RestoreMaxJSPanel(); // defined after class
+void ToggleMaxJSPanel();
 
 // ══════════════════════════════════════════════════════════════
 //  WebView2 Panel

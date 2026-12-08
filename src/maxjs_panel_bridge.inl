@@ -23,10 +23,6 @@ void MaxJSNotifyMaterialEdited(ReferenceTarget* target) {
 
 void TogglePanel() {
     Interface* ip = GetCOREInterface();
-    if (g_panel && g_panel->IsViewportHosted() && ip && ip->IsViewportMaxed()) {
-        KillPanel();
-        return;
-    }
 
     // While the GPU viewport runs the panel is only concealed: hiding it for real would stop the
     // frames. The toggle brings it up and puts it away without touching the stream.
@@ -111,23 +107,6 @@ void SetMaxJSPathTracingSettings(int renderSamples, int bounces, float giClamp, 
     }
 }
 
-void StartMaxJSActiveShade(Bitmap* target) {
-    if (!g_panel) EnsurePanel();
-    if (g_panel) g_panel->StartActiveShade(target);
-}
-void StopMaxJSActiveShade() {
-    if (g_panel) g_panel->StopActiveShade();
-}
-HWND GetMaxJSWebViewHWND() {
-    return g_panel ? g_panel->hwnd_ : nullptr;
-}
-void ReparentMaxJSPanel(HWND newParent) {
-    if (!g_panel) TogglePanel();
-    if (g_panel) g_panel->ReparentIntoViewport(newParent);
-}
-void RestoreMaxJSPanel() {
-    if (g_panel) g_panel->RestoreFromViewport();
-}
 bool RenderMaxJSFrameToBitmap(Bitmap* target, int width, int height, TimeValue t, RendProgressCallback* prog) {
     EnsurePanel();
     if (!g_panel) return false;
@@ -160,10 +139,6 @@ bool StartMaxJSRenderSequence(const std::wstring& outputPath,
 namespace MaxJSViewportStream {
 
 bool Start(int width, int height, std::wstring& error) {
-    if (g_panel && g_panel->IsViewportHosted()) {
-        error = L"ActiveShade is showing max.js in a viewport; stop it first";
-        return false;
-    }
     // The stream needs the panel running but keeps its window out of sight; when it stops, the
     // panel goes back to how the user had it. Concealed before it is shown, so it never flashes.
     const bool panelWasVisible = g_panel && g_panel->hwnd_ && IsWindowVisible(g_panel->hwnd_);

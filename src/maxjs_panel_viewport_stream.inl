@@ -40,7 +40,9 @@
     // with it. Fully transparent and click-through instead, it keeps rendering, takes no input and
     // is not in the way.
     bool vpStreamPanelConcealed_ = false;
-    bool vpStreamPanelWasVisible_ = true;  // what the stream found, and puts back when it stops
+    // Whether the panel is shown when the stream stops: as the stream found it, until the user
+    // brings it up or closes it.
+    bool vpStreamPanelWasVisible_ = true;
 
     bool IsViewportStreamOn() const { return vpStreamEnabled_; }
     bool IsPanelConcealed() const { return vpStreamPanelConcealed_; }
@@ -76,6 +78,14 @@
             vpStreamPanelWasVisible_ = true;
             if (hwnd_) SetForegroundWindow(hwnd_);
         }
+    }
+
+    // The window's close button while the stream runs. Closing the panel for real ends the stream
+    // (Destroy), and the viewport would lose its frames: the window is put away instead, and the
+    // panel is closed when the stream stops.
+    void CloseViewportStreamPanel() {
+        SetPanelConcealed(true);
+        vpStreamPanelWasVisible_ = false;
     }
 
     volatile LONG* ViewportStreamWords() const {
@@ -182,7 +192,8 @@
         return true;
     }
 
-    // The panel as the stream found it: shown again, or closed again if the stream opened it.
+    // The panel after the stream: shown again, or closed if the stream opened it or the user
+    // closed it since.
     void RestorePanelAfterViewportStream() {
         SetPanelConcealed(false);
         if (!vpStreamPanelWasVisible_ && hwnd_ && IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_HIDE);

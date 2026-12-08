@@ -631,7 +631,7 @@ export function createMaxJSFxController({
         if (sizeChanged || toneMappingChanged) {
             // PassNode render targets resize themselves from the renderer dimensions.
             // Rebuilding the whole post-FX graph here allocates a second full set of
-            // effect targets after panel resize in ActiveShade/WebView2.
+            // effect targets after panel resize in WebView2.
             queuePipelineUpdate({ output: true });
         }
 

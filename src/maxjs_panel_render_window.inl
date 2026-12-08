@@ -226,20 +226,12 @@
     }
 
     void PrepareProductionRenderWindow() {
-        const bool wasHosted = IsViewportHosted();
-        const bool wasCapturingActiveShade = asCapturing_;
-
-        StopActiveShade();
-        if (wasHosted) RestoreFromViewport();
-
         if (hwnd_) {
             ShowWindow(hwnd_, SW_SHOWNORMAL);
             NormalizeFloatingWindow(true);
             InvalidateControllerBoundsCache();
             Resize();
         }
-
-        (void)wasCapturingActiveShade;
     }
 
     void RestoreProductionRenderWindow() {
@@ -430,68 +422,24 @@
         return true;
     }
 
-    // ── ActiveShade capture ─────────────────────────────────
+    // ── Floating window state ───────────────────────────────
 
-    Bitmap* asTarget_ = nullptr;
-    bool asCapturing_ = false;
-    bool asCaptureInFlight_ = false;
-    // Persistent scratch buffers reused across ActiveShade captures to avoid
-    // churning 8MB/frame at 1080p (~120MB/s alloc/free at 15fps cadence).
-    std::vector<BYTE> asPixelScratch_;
-    std::vector<BMM_Color_64> asLineScratch_;
-    ComPtr<IWICImagingFactory> asWicFactory_;
-    HWND originalParent_ = nullptr;
-    HWND embeddedViewportHwnd_ = nullptr;
-    LONG originalStyle_ = 0;
-    RECT originalRect_ = {};
-    RECT lastFloatingRect_ = {};
-    bool haveLastFloatingRect_ = false;
     RECT lastFloatingAnchorRect_ = {};
     bool haveLastFloatingAnchorRect_ = false;
     bool floatingInSizeMove_ = false;
-    bool hostSubclassAttached_ = false;
     RECT lastControllerBounds_ = {};
     bool haveLastControllerBounds_ = false;
-    static constexpr UINT_PTR kHostSubclassId = 0xC0DE5A1Dull;
-
-    // ActiveShade hosted mode: attach once and leave the WebView2 backbuffer
-    // alone. Panel resizes must not call controller_->put_Bounds, restart the
-    // renderer, or run an aspect-correction recovery path.
-    ULONGLONG lastHostResizeMs_ = 0;
-    static constexpr DWORD kCaptureSuppressMs = 750;
-    int activeShadeHostedWidth_ = 0;
-    int activeShadeHostedHeight_ = 0;
-    int activeShadeHostClientWidth_ = 0;
-    int activeShadeHostClientHeight_ = 0;
-
-    bool IsViewportHosted() const {
-        return originalParent_ != nullptr && embeddedViewportHwnd_ != nullptr;
-    }
 
     void RequestPanelKill() {
         RequestGlobalPanelKill();
     }
 
-    void RememberFloatingBounds() {
-        if (!hwnd_ || IsViewportHosted() || IsIconic(hwnd_)) return;
-
-        RECT rect = {};
-        if (!GetWindowRect(hwnd_, &rect)) return;
-        if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-
-        lastFloatingRect_ = rect;
-        haveLastFloatingRect_ = true;
-    }
-
     void BeginFloatingSizeMove() {
-        if (IsViewportHosted()) return;
         floatingInSizeMove_ = true;
     }
 
     void EndFloatingSizeMove() {
-        if (IsViewportHosted()) return;
         floatingInSizeMove_ = false;
-        RememberFloatingBounds();
         haveLastFloatingAnchorRect_ = false;
     }
 
@@ -551,7 +499,7 @@
     }
 
     void NormalizeFloatingWindow(bool forceRecenter = false) {
-        if (!hwnd_ || IsViewportHosted() || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) || floatingInSizeMove_) return;
+        if (!hwnd_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) || floatingInSizeMove_) return;
 
         RECT rect = {};
         if (!GetWindowRect(hwnd_, &rect)) return;
@@ -613,7 +561,6 @@
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
 
-        RememberFloatingBounds();
         if (hasAnchorRect) {
             lastFloatingAnchorRect_ = anchorRect;
             haveLastFloatingAnchorRect_ = true;
@@ -622,345 +569,9 @@
         }
     }
 
-    bool MaintainViewportHost() {
-        if (!IsViewportHosted()) return true;
-        if (!hwnd_ || !IsWindow(hwnd_)) {
-            return false;
-        }
-        if (!IsWindow(embeddedViewportHwnd_)) {
-            // Host HWND transiently invalid (3ds Max min/max, layout
-            // rebuilds, DPI changes). Don't tear down to floating —
-            // just hide and wait. ReparentIntoViewport reattaches on
-            // the next session; RestoreFromViewport is the only path
-            // that actually unhosts (EndSession / Escape / Destroy).
-            hostSubclassAttached_ = false;
-            if (IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_HIDE);
-            return false;
-        }
-
-        // Alt+W maximizes the Nitrous viewport by expanding this very HWND to
-        // fill the whole Max window. Do not resize/collapse the WebView here:
-        // even one hosted resize can leak renderer-side resources in
-        // ActiveShade. Hiding preserves the fixed backbuffer for unmax.
-        Interface* ip = GetCOREInterface();
-        if (ip && ip->IsViewportMaxed()) {
-            if (IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_HIDE);
-            return false;
-        }
-
-        if (!hostSubclassAttached_) AttachHostSubclass();
-
-        const LONG hostedStyle = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
-        bool reattached = false;
-        if (GetWindowLong(hwnd_, GWL_STYLE) != hostedStyle) {
-            SetWindowLong(hwnd_, GWL_STYLE, hostedStyle);
-            reattached = true;
-        }
-        if (GetParent(hwnd_) != embeddedViewportHwnd_) {
-            SetParent(hwnd_, embeddedViewportHwnd_);
-            reattached = true;
-        }
-
-        HWND hostRoot = GetAncestor(embeddedViewportHwnd_, GA_ROOT);
-        if ((hostRoot && IsIconic(hostRoot)) || !IsWindowVisible(embeddedViewportHwnd_)) {
-            if (IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_HIDE);
-            return false;
-        }
-
-        RECT vpRect = {};
-        if (!GetClientRect(embeddedViewportHwnd_, &vpRect)) {
-            return false;
-        }
-
-        const int width = vpRect.right - vpRect.left;
-        const int height = vpRect.bottom - vpRect.top;
-        if (width < 64 || height < 64) {
-            if (IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_HIDE);
-            return false;
-        }
-
-        activeShadeHostClientWidth_ = width;
-        activeShadeHostClientHeight_ = height;
-
-        RECT childWin = {};
-        const bool haveChildWin = GetWindowRect(hwnd_, &childWin);
-        POINT childOrigin = { childWin.left, childWin.top };
-        if (haveChildWin) ScreenToClient(embeddedViewportHwnd_, &childOrigin);
-        const bool shellNeedsPanelFit =
-            reattached ||
-            !IsWindowVisible(hwnd_) ||
-            !haveChildWin ||
-            childOrigin.x != 0 ||
-            childOrigin.y != 0 ||
-            (childWin.right - childWin.left) != width ||
-            (childWin.bottom - childWin.top) != height;
-
-        // Fit the native shell to the ActiveShade panel, but deliberately do
-        // not call Resize(true). The WebView2 controller keeps the initial
-        // backbuffer size for the whole session.
-        if (shellNeedsPanelFit) {
-            SetWindowPos(hwnd_, HWND_TOP, 0, 0,
-                width, height,
-                SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW);
-        }
-        return true;
-    }
-
-    bool MaintainWindowState() {
-        if (IsViewportHosted()) {
-            return MaintainViewportHost();
-        }
-
-        NormalizeFloatingWindow(false);
-        return true;
-    }
-
-    static LRESULT CALLBACK HostSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l,
-                                             UINT_PTR id, DWORD_PTR ref) {
-        auto* self = reinterpret_cast<MaxJSPanel*>(ref);
-        if (!self) return DefSubclassProc(h, msg, w, l);
-
-        switch (msg) {
-        case WM_SIZE:
-        case WM_WINDOWPOSCHANGED:
-            // Host (Max viewport) resized. Ignore it. ActiveShade keeps the
-            // first WebView2 size for the whole session.
-            if (self->embeddedViewportHwnd_ == h && self->hwnd_ && IsWindow(self->hwnd_)) {
-                self->lastHostResizeMs_ = 0;
-            }
-            break;
-        case WM_NCDESTROY:
-            RemoveWindowSubclass(h, &MaxJSPanel::HostSubclassProc, id);
-            if (self->embeddedViewportHwnd_ == h) {
-                self->hostSubclassAttached_ = false;
-            }
-            break;
-        }
-        return DefSubclassProc(h, msg, w, l);
-    }
-
-    void AttachHostSubclass() {
-        if (hostSubclassAttached_) return;
-        if (!embeddedViewportHwnd_ || !IsWindow(embeddedViewportHwnd_)) return;
-        if (SetWindowSubclass(embeddedViewportHwnd_, &MaxJSPanel::HostSubclassProc,
-                              kHostSubclassId, reinterpret_cast<DWORD_PTR>(this))) {
-            hostSubclassAttached_ = true;
-        }
-    }
-
-    void DetachHostSubclass() {
-        if (!hostSubclassAttached_) return;
-        if (embeddedViewportHwnd_ && IsWindow(embeddedViewportHwnd_)) {
-            RemoveWindowSubclass(embeddedViewportHwnd_,
-                                 &MaxJSPanel::HostSubclassProc, kHostSubclassId);
-        }
-        hostSubclassAttached_ = false;
-    }
-
-    void StartActiveShade(Bitmap* target) {
-        asTarget_ = target;
-        asCapturing_ = true;
-        StartActiveShadePump();
-        RefreshCallbackRegistration(true);
-    }
-
-    void StopActiveShade() {
-        asCapturing_ = false;
-        asCaptureInFlight_ = false;
-        asTarget_ = nullptr;
-        StopActiveShadePump();
-        // Release the 1080p-sized scratch buffers so they don't sit idle
-        // between ActiveShade sessions. WIC factory is cheap to keep alive.
-        std::vector<BYTE>().swap(asPixelScratch_);
-        std::vector<BMM_Color_64>().swap(asLineScratch_);
-        RefreshCallbackRegistration();
-    }
-
-    // Reparent WebView2 into a viewport HWND — true GPU overlay
-    void ReparentIntoViewport(HWND viewportHwnd) {
-        if (!hwnd_ || !viewportHwnd || !IsWindow(viewportHwnd)) return;
-
-        if (IsViewportHosted() && embeddedViewportHwnd_ == viewportHwnd) {
-            AttachHostSubclass();
-            RefreshCallbackRegistration(true);
-            return;
-        }
-
-        if (!IsViewportHosted()) {
-            RememberFloatingBounds();
-            originalParent_ = GetParent(hwnd_);
-            originalStyle_ = GetWindowLong(hwnd_, GWL_STYLE);
-            GetWindowRect(hwnd_, &originalRect_);
-        } else if (embeddedViewportHwnd_ != viewportHwnd) {
-            DetachHostSubclass();
-        }
-        embeddedViewportHwnd_ = viewportHwnd;
-
-        // Strip window chrome, make it a child of the viewport
-        SetWindowLong(hwnd_, GWL_STYLE, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
-        SetParent(hwnd_, viewportHwnd);
-        InvalidateControllerBoundsCache();
-
-        // Initial attach is the only hosted path allowed to size WebView2.
-        RECT vpRect = {};
-        GetClientRect(viewportHwnd, &vpRect);
-        activeShadeHostedWidth_ = std::max(64, static_cast<int>(vpRect.right - vpRect.left));
-        activeShadeHostedHeight_ = std::max(64, static_cast<int>(vpRect.bottom - vpRect.top));
-        activeShadeHostClientWidth_ = activeShadeHostedWidth_;
-        activeShadeHostClientHeight_ = activeShadeHostedHeight_;
-        lastHostResizeMs_ = 0;
-        SetWindowPos(hwnd_, HWND_TOP, 0, 0,
-            activeShadeHostedWidth_, activeShadeHostedHeight_,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        Resize(true);
-
-        AttachHostSubclass();
-        RefreshCallbackRegistration(true);
-    }
-
-    // Restore to original floating window
-    void RestoreFromViewport() {
-        if (!hwnd_ || !IsViewportHosted()) return;
-
-        DetachHostSubclass();
-
-        HWND restoreParent = originalParent_;
-        if (!restoreParent || !IsWindow(restoreParent)) {
-            Interface* ip = GetCOREInterface();
-            restoreParent = ip ? ip->GetMAXHWnd() : nullptr;
-        }
-        if (!restoreParent) return;
-
-        SetParent(hwnd_, restoreParent);
-        SetWindowLong(hwnd_, GWL_STYLE, originalStyle_);
-        InvalidateControllerBoundsCache();
-        const RECT& restoreRect = haveLastFloatingRect_ ? lastFloatingRect_ : originalRect_;
-        SetWindowPos(hwnd_, nullptr,
-            restoreRect.left, restoreRect.top,
-            restoreRect.right - restoreRect.left,
-            restoreRect.bottom - restoreRect.top,
-            SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE);
-        embeddedViewportHwnd_ = nullptr;
-        originalParent_ = nullptr;
-        activeShadeHostedWidth_ = 0;
-        activeShadeHostedHeight_ = 0;
-        activeShadeHostClientWidth_ = 0;
-        activeShadeHostClientHeight_ = 0;
-        lastHostResizeMs_ = 0;
-        Resize();
-        NormalizeFloatingWindow(true);
-        RefreshCallbackRegistration(true);
-    }
-
-    void CaptureActiveShadeFrame() {
-        if (!webview_ || !asTarget_ || !asCapturing_) return;
-        if (asCaptureInFlight_) return;
-        if (!MaintainWindowState()) return;
-
-        // Suppress captures while the host is mid-resize. CapturePreview is the
-        // single heaviest thing the plugin does — JPEG encode of the WebView,
-        // WIC decode + scale + BGRA convert + Max Bitmap blit — and firing it
-        // 15x/sec on top of a browser that's already fighting a resize storm
-        // is exactly what drops to 5fps and inflates GPU memory. Once the
-        // user stops dragging, normal capture cadence resumes on the next
-        // timer tick.
-        if (GetTickCount64() - lastHostResizeMs_ < kCaptureSuppressMs) return;
-
-        ComPtr<IStream> stream;
-        CreateStreamOnHGlobal(NULL, TRUE, &stream);
-        asCaptureInFlight_ = true;
-
-        HRESULT captureStart = webview_->CapturePreview(
-            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
-            stream.Get(),
-            Callback<ICoreWebView2CapturePreviewCompletedHandler>(
-                [this, stream](HRESULT hr) -> HRESULT {
-                    auto finish = [this]() -> HRESULT {
-                        asCaptureInFlight_ = false;
-                        return S_OK;
-                    };
-                    if (FAILED(hr) || !asTarget_ || !asCapturing_) return finish();
-
-                    // Reset stream
-                    LARGE_INTEGER zero = {};
-                    stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-
-                    // WIC factory is expensive to create; cache it for the
-                    // lifetime of the panel and reuse across captures.
-                    if (!asWicFactory_) {
-                        CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                            CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&asWicFactory_));
-                        if (!asWicFactory_) return finish();
-                    }
-
-                    ComPtr<IWICBitmapDecoder> decoder;
-                    asWicFactory_->CreateDecoderFromStream(stream.Get(), nullptr,
-                        WICDecodeMetadataCacheOnLoad, &decoder);
-                    if (!decoder) return finish();
-
-                    ComPtr<IWICBitmapFrameDecode> frame;
-                    decoder->GetFrame(0, &frame);
-                    if (!frame) return finish();
-
-                    UINT srcW, srcH;
-                    frame->GetSize(&srcW, &srcH);
-                    if (srcW == 0 || srcH == 0) return finish();
-
-                    // Scale to target bitmap size
-                    int dstW = asTarget_->Width();
-                    int dstH = asTarget_->Height();
-                    if (dstW <= 0 || dstH <= 0) return finish();
-
-                    ComPtr<IWICBitmapScaler> scaler;
-                    if (FAILED(asWicFactory_->CreateBitmapScaler(&scaler)) || !scaler) return finish();
-                    if (FAILED(scaler->Initialize(frame.Get(), dstW, dstH,
-                        WICBitmapInterpolationModeLinear))) return finish();
-
-                    // Convert to BGRA
-                    ComPtr<IWICFormatConverter> converter;
-                    if (FAILED(asWicFactory_->CreateFormatConverter(&converter)) || !converter) return finish();
-                    if (FAILED(converter->Initialize(scaler.Get(),
-                        GUID_WICPixelFormat32bppBGRA,
-                        WICBitmapDitherTypeNone, nullptr, 0,
-                        WICBitmapPaletteTypeCustom))) return finish();
-
-                    // Reuse persistent scratch buffers — this used to allocate
-                    // 8MB/frame at 1080p (~120MB/s churn) plus free on exit.
-                    const size_t pixelBytes = static_cast<size_t>(dstW) * dstH * 4;
-                    if (asPixelScratch_.size() < pixelBytes) asPixelScratch_.resize(pixelBytes);
-                    if (asLineScratch_.size() < static_cast<size_t>(dstW)) asLineScratch_.resize(dstW);
-
-                    if (FAILED(converter->CopyPixels(nullptr, dstW * 4,
-                        static_cast<UINT>(pixelBytes), asPixelScratch_.data()))) return finish();
-
-                    // Scanline-at-a-time write instead of per-pixel. The
-                    // per-pixel call was 2M PutPixels/frame at 1080p (30M/sec
-                    // at 15fps) — all SDK-boundary overhead. One call per
-                    // scanline cuts that ~2000x.
-                    BMM_Color_64* line = asLineScratch_.data();
-                    const BYTE* src = asPixelScratch_.data();
-                    for (int y = 0; y < dstH; y++) {
-                        for (int x = 0; x < dstW; x++) {
-                            const int idx = x * 4;
-                            line[x].b = static_cast<WORD>(src[idx + 0]) << 8;
-                            line[x].g = static_cast<WORD>(src[idx + 1]) << 8;
-                            line[x].r = static_cast<WORD>(src[idx + 2]) << 8;
-                            line[x].a = 0xFFFF;
-                        }
-                        asTarget_->PutPixels(0, y, dstW, line);
-                        src += dstW * 4;
-                    }
-                    asTarget_->RefreshWindow();
-
-                    return finish();
-                }).Get());
-        if (FAILED(captureStart)) asCaptureInFlight_ = false;
-    }
-
     // ── Window management ────────────────────────────────────
 
-    void Resize(bool allowHosted = false) {
-        if (!allowHosted && IsViewportHosted()) return;
+    void Resize() {
         if (!controller_ || !hwnd_) return;
         RECT b;
         if (!GetClientRect(hwnd_, &b)) return;
@@ -977,11 +588,9 @@
         if (vpStreamEnabled_) MaxJSViewportStream::OnPanelClosing();
         vpStreamEnabled_ = false;
         CloseViewportStreamBuffer();
-        StopActiveShade();
         if (hwnd_) KillTimer(hwnd_, RENDER_SEQUENCE_TIMER_ID);
         FinishRenderSequence(false);
         if (renderImageEvent_) { CloseHandle(renderImageEvent_); renderImageEvent_ = nullptr; }
-        if (originalParent_) RestoreFromViewport();
         UnregisterCallbacks();
         if (controller_) { controller_->Close(); controller_ = nullptr; }
         webview_ = nullptr;
@@ -990,8 +599,6 @@
         gpuNormalsLive_ = false;
         useBinary_ = false;
         dirty_ = true;
-        embeddedViewportHwnd_ = nullptr;
-        haveLastFloatingRect_ = false;
         fastDirtyHandles_.clear();
         selectionDirtyHandles_.clear();
         selectionRescanDirty_ = false;
@@ -1040,13 +647,7 @@
         }
         switch (msg) {
         case WM_SIZE:
-            if (p) {
-                p->Resize();
-                if (!p->IsViewportHosted()) p->RememberFloatingBounds();
-            }
-            return 0;
-        case WM_MOVE:
-            if (p && !p->IsViewportHosted()) p->RememberFloatingBounds();
+            if (p) p->Resize();
             return 0;
         case WM_ENTERSIZEMOVE:
             if (p) p->BeginFloatingSizeMove();
@@ -1069,12 +670,6 @@
                 p->OnTimer();
             }
             return 0;
-        case WM_AS_TICK:
-            if (p) {
-                InterlockedExchange(&p->activeShadeTickPosted_, 0);
-                p->CaptureActiveShadeFrame();
-            }
-            return 0;
         case WM_EXPORT_SNAPSHOT:
             if (p) p->RequestSnapshotExport();
             return 0;
@@ -1086,7 +681,6 @@
             return 0;
         case WM_TIMER:
             if (wParam == SYNC_TIMER_ID && p) p->OnTimer();
-            if (wParam == AS_TIMER_ID && p) p->CaptureActiveShadeFrame();
             if (wParam == RENDER_SEQUENCE_TIMER_ID && p) {
                 KillTimer(hwnd, RENDER_SEQUENCE_TIMER_ID);
                 p->PumpRenderSequenceStep();
@@ -1096,15 +690,13 @@
             KillPanel();
             return 0;
         case WM_CLOSE:
-            RequestGlobalPanelKill();
-            return 0;
-        case WM_KEYDOWN:
-            // Escape exits ActiveShade viewport mode
-            if (wParam == VK_ESCAPE && p && p->originalParent_) {
-                p->RestoreFromViewport();
+            // The GPU viewport shows this panel's frames: closing the window must not end them.
+            if (p && p->IsViewportStreamOn()) {
+                p->CloseViewportStreamPanel();
                 return 0;
             }
-            break;
+            RequestGlobalPanelKill();
+            return 0;
         }
         return DefWindowProc(hwnd, msg, wParam, lParam);
     }

@@ -16,7 +16,6 @@ Architecture is split between viewer and standalone into two optimized paths: th
 - **Fast Sync** using native callbacks, shared buffer binary deltas.
 - **Relay Mode** turns the DCC into a headless scene producer for a vanilla Three.js project, with one explicit Relay button and no duplicate local render loop.
 - **Three.js Renderer** with WGL2, WebGPU and WebGPU with forced WebGL.
-- **ActiveShade** can directly embed into 3ds Max viewport. Uses a custom workaround instead of Autodesk's API so it does not lag or choke 3ds Max down.
 - **Snapshot Builder** exports your scene to a deployable website in one click, with optimized packed geometry, copied assets, runtime layers, camera/look state, lighting, materials, animation, and standalone viewer files ready to host.
 - **Programmable (`ctx`)** — edit the live synced scene via `ctx.maxScene` (transforms, visibility, queries) and add JS-owned objects via `ctx.js`, wired from `project.maxjs.json` and `scripts/*.js`.
 - **PostFX** includes SSGI, SSR, Bloom, Toon and much more. See full list below.
@@ -32,7 +31,7 @@ Architecture is split between viewer and standalone into two optimized paths: th
 
 **Three.js Objects:** In create menu you can find max.js objects like "Audio Origin"
 
-**ActiveShade:** Assign the **three.js** renderer in settings and start ActiveShade to embed the same WebView2 viewport in the Max viewport. This is a hack so expect it to go off view sometimes. Use the kill macroscript or restart via CTRL+SHIFT+R
+**GPU Viewport:** Run "max.js GPU Viewport" from the max.js menu or the viewport's shading label menu to show the viewer inside the active 3ds Max viewport, under Max's own gizmos. Run it again in that viewport to turn it off.
 
 
 
@@ -43,7 +42,17 @@ max.js exposes three stable viewer pipelines:
 | Mode | Purpose |
 |---|---|
 | **WGL2** | Simple WebGL2 compatibility path with a small safe FX stack. |
-| **WebGPU** | Main advanced renderer path for the full max.js FX stack. Supports forcing WebGL. |
+| **WebGPU** | Main advanced renderer path for the full max.js FX stack. |
+| **TSL_GL** | The WebGPU renderer on its WebGL2 backend (**Force WebGL**). Runs TSL materials and the PostFX controller without native WebGPU, and takes over when WebGPU fails to start. |
+
+## GPU Viewport
+
+**max.js GPU Viewport** shows the viewer's frame inside a native 3ds Max viewport. 3ds Max still draws its own gizmos, wireframe overlay and viewport labels over the frame, and the viewer camera follows that viewport.
+
+- Start it from the **max.js** menu or the viewport's shading label menu. It opens the viewer if needed and needs a Nitrous 3D viewport in a shaded style; 3ds Max draws Wireframe and Bounding Box itself.
+- The frame stays in the viewport it was started in. Running the command from another viewport moves it there; running it in the viewport that shows the frame turns it off.
+- The max.js window stays out of sight while it runs; the **max.js** toggle brings it up to reach the viewer controls. **Kill max.js** ends it and the viewport returns to 3ds Max's own shading.
+- MAXScript: `MaxJSViewport.on()`, `.off()`, `.toggle()` and `.status()`. `MaxJSViewport.scale` (0.1 to 1) sets the render size as a share of the viewport's.
 
 ## Scene Data
 

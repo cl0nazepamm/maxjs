@@ -19,11 +19,6 @@ extern HINSTANCE hInstance;
 extern void EnsureMaxJSPanel();
 extern void PrepareMaxJSProductionRenderWindow();
 extern void RestoreMaxJSProductionRenderWindow();
-extern void StartMaxJSActiveShade(Bitmap* target);
-extern void StopMaxJSActiveShade();
-extern HWND GetMaxJSWebViewHWND();
-extern void ReparentMaxJSPanel(HWND newParent);
-extern void RestoreMaxJSPanel();
 extern void SetMaxJSPathTracingSettings(int renderSamples, int bounces, float giClamp, bool freezeSync);
 extern bool RenderMaxJSFrameToBitmap(Bitmap* target, int width, int height, TimeValue t,
                                      INode* renderViewNode, const ViewParams* renderViewParams,
@@ -168,84 +163,10 @@ static void ResolveBrowserRenderFrameRange(TimeValue renderTime,
 }
 
 // ══════════════════════════════════════════════════════════════
-//  ThreeJS Interactive Render (ActiveShade)
-//  Opens the MaxJS panel as the "render" output.
-// ══════════════════════════════════════════════════════════════
-
-class ThreeJSInteractiveRender : public IInteractiveRender {
-    HWND ownerWnd_ = nullptr;
-    INode* sceneRoot_ = nullptr;
-    INode* viewNode_ = nullptr;
-    Bitmap* bitmap_ = nullptr;
-    ViewExp* viewExp_ = nullptr;
-    IIRenderMgr* renderMgr_ = nullptr;
-    bool rendering_ = false;
-    bool useViewNode_ = false;
-    Box2 region_;
-
-public:
-    void BeginSession() override {
-        rendering_ = true;
-        // Ensure panel exists
-        EnsureMaxJSPanel();
-        // Reparent WebView2 into the viewport — true GPU compositing
-        if (ownerWnd_)
-            ReparentMaxJSPanel(ownerWnd_);
-    }
-    void EndSession() override {
-        rendering_ = false;
-        RestoreMaxJSPanel();
-    }
-
-    void SetOwnerWnd(HWND h) override { ownerWnd_ = h; }
-    HWND GetOwnerWnd() const override { return ownerWnd_; }
-
-    void SetIIRenderMgr(IIRenderMgr* m) override { renderMgr_ = m; }
-    IIRenderMgr* GetIIRenderMgr(IIRenderMgr*) const override { return renderMgr_; }
-
-    void SetBitmap(Bitmap* b) override { bitmap_ = b; }
-    Bitmap* GetBitmap(Bitmap*) const override { return bitmap_; }
-
-    void SetSceneINode(INode* n) override { sceneRoot_ = n; }
-    INode* GetSceneINode() const override { return sceneRoot_; }
-
-    void SetUseViewINode(bool b) override { useViewNode_ = b; }
-    bool GetUseViewINode() const override { return useViewNode_; }
-
-    void SetViewINode(INode* n) override { viewNode_ = n; }
-    INode* GetViewINode() const override { return viewNode_; }
-
-    void SetViewExp(ViewExp* v) override { viewExp_ = v; }
-    ViewExp* GetViewExp() const override { return viewExp_; }
-
-    void SetRegion(const Box2& r) override { region_ = r; }
-    const Box2& GetRegion() const override { return region_; }
-
-    void SetDefaultLights(DefaultLight*, int) override {}
-    const DefaultLight* GetDefaultLights(int& n) const override { n = 0; return nullptr; }
-
-    void SetProgressCallback(IProgressCallback*) override {}
-    const IProgressCallback* GetProgressCallback() const override { return nullptr; }
-
-    void Render(Bitmap*) override {}
-
-    ULONG GetNodeHandle(int, int) override { return 0; }
-    bool GetScreenBBox(Box2&, INode*) override { return false; }
-
-    ActionTableId GetActionTableId() override { return 0; }
-    ActionCallback* GetActionCallback() override { return nullptr; }
-
-    BOOL IsRendering() override { return rendering_; }
-    void AbortRender() override { rendering_ = false; }
-
-};
-
-// ══════════════════════════════════════════════════════════════
 //  ThreeJS Renderer
 // ══════════════════════════════════════════════════════════════
 
 class ThreeJSRenderer : public Renderer {
-    ThreeJSInteractiveRender interactiveRender_;
     int renderWidth_ = 0;
     int renderHeight_ = 0;
     bool stopRequested_ = false;
@@ -415,9 +336,8 @@ public:
     bool CompatibleWithAnyRenderElement() const override { return false; }
     bool CompatibleWithRenderElement(IRenderElement&) const override { return false; }
 
-    IInteractiveRender* GetIInteractiveRender() override {
-        return &interactiveRender_;
-    }
+    // No ActiveShade: the viewer shows in a viewport through the max.js GPU Viewport.
+    IInteractiveRender* GetIInteractiveRender() override { return nullptr; }
 
     void GetVendorInformation(MSTR& info) const override { info = _T("max.js"); }
     void GetPlatformInformation(MSTR& info) const override { info = _T("Three.js / WebView2"); }

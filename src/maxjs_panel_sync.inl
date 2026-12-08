@@ -9,15 +9,6 @@
         }
     }
 
-    static VOID CALLBACK ActiveShadeTimerQueueProc(PVOID param, BOOLEAN) {
-        auto* self = static_cast<MaxJSPanel*>(param);
-        if (!self || !self->hwnd_) return;
-        if (InterlockedCompareExchange(&self->activeShadeTickPosted_, 1, 0) != 0) return;
-        if (!PostMessage(self->hwnd_, WM_AS_TICK, 0, 0)) {
-            InterlockedExchange(&self->activeShadeTickPosted_, 0);
-        }
-    }
-
     void StartSyncPump() {
         if (!hwnd_ || syncTimerQueueTimer_ || syncTimerUsesWndTimer_) return;
         InterlockedExchange(&syncTickPosted_, 0);
@@ -40,30 +31,6 @@
             syncTimerUsesWndTimer_ = false;
         }
         InterlockedExchange(&syncTickPosted_, 0);
-    }
-
-    void StartActiveShadePump() {
-        if (!hwnd_ || activeShadeTimerQueueTimer_ || activeShadeTimerUsesWndTimer_) return;
-        InterlockedExchange(&activeShadeTickPosted_, 0);
-        if (!CreateTimerQueueTimer(&activeShadeTimerQueueTimer_, nullptr, ActiveShadeTimerQueueProc, this,
-                                   AS_INTERVAL_MS, AS_INTERVAL_MS, WT_EXECUTEDEFAULT)) {
-            activeShadeTimerQueueTimer_ = nullptr;
-            SetTimer(hwnd_, AS_TIMER_ID, AS_INTERVAL_MS, nullptr);
-            activeShadeTimerUsesWndTimer_ = true;
-        }
-    }
-
-    void StopActiveShadePump() {
-        if (activeShadeTimerQueueTimer_) {
-            HANDLE timer = activeShadeTimerQueueTimer_;
-            activeShadeTimerQueueTimer_ = nullptr;
-            DeleteTimerQueueTimer(nullptr, timer, INVALID_HANDLE_VALUE);
-        }
-        if (activeShadeTimerUsesWndTimer_ && hwnd_) {
-            KillTimer(hwnd_, AS_TIMER_ID);
-            activeShadeTimerUsesWndTimer_ = false;
-        }
-        InterlockedExchange(&activeShadeTickPosted_, 0);
     }
 
     void GetActiveCameraAtTime(CameraData& cam, TimeValue t) {
@@ -2930,7 +2897,7 @@
     bool ShouldKeepCallbacksRegistered() const {
         if (slowJsonSyncMode_) return false;
         if (!hwnd_ || !IsWindow(hwnd_)) return false;
-        if (renderLocked_ || asCapturing_ || IsViewportHosted()) return true;
+        if (renderLocked_) return true;
         return IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
     }
 
@@ -3440,14 +3407,8 @@
     void OnTimer() {
         if (!hwnd_) return;
         if (renderLocked_) return;  // suppress all polling during production render
-        // ActiveShade host transitions (maximize/minimize/layout changes) can
-        // temporarily hide the child panel while the viewport host is invalid
-        // or reports a tiny client rect. We still need to run the host-state
-        // maintenance path while hidden so the panel can reattach/re-show once
-        // 3ds Max restores the viewport window. For the floating panel path,
-        // hidden still means "user closed it", so keep the old early-out.
-        if (!IsViewportHosted() && !IsWindowVisible(hwnd_)) return;
-        if (!MaintainWindowState()) return;
+        if (!IsWindowVisible(hwnd_)) return;  // hidden means the user closed the panel
+        NormalizeFloatingWindow(false);
         if (!jsReady_ || !webview_) return;
         tickCount_++;
 

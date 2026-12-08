@@ -85,11 +85,8 @@
     bool haveLastDeformLivePollTime_ = false;
     TimeValue lastDeformLivePollTime_ = 0;
     HANDLE syncTimerQueueTimer_ = nullptr;
-    HANDLE activeShadeTimerQueueTimer_ = nullptr;
     bool syncTimerUsesWndTimer_ = false;
-    bool activeShadeTimerUsesWndTimer_ = false;
     volatile LONG syncTickPosted_ = 0;
-    volatile LONG activeShadeTickPosted_ = 0;
 
     std::map<std::wstring, std::wstring> texDirMap_;    // dir → host
     int texDirCount_ = 0;

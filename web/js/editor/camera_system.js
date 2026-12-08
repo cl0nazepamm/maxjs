@@ -46,20 +46,39 @@ function createCameraSystem(deps = {}) {
             deps.bridge.send('lock_camera', { handle: String(handle) });
         });
 
+        // While the host shows this viewer's frame in one of its own viewports
+        // (viewport_stream.js), that viewport owns the view: the host draws its gizmos
+        // over the frame, so the frame has to be of the host's camera. Navigation is
+        // off and the host's camera packets apply, whatever the saved lock says. The
+        // saved lock is not written; it applies again when the stream stops.
+        function isHostViewportCameraOwner() {
+            return deps.viewportStream?.isEnabled?.() === true;
+        }
+
+        function isCameraLocked() {
+            return deps.camLock || isHostViewportCameraOwner();
+        }
+
         function syncCameraLockButtonUi() {
             const el = document.getElementById('btnCamLock');
             if (!el) return;
             const layerMode = deps.layerManager?.cameraMode ?? 'viewport';
             const layerOwned = layerMode !== 'viewport';
-            el.classList.toggle('active', deps.camLock || layerOwned);
-            el.disabled = layerOwned;
+            const hostOwned = !layerOwned && isHostViewportCameraOwner();
+            const locked = isCameraLocked();
+            el.classList.toggle('active', locked || layerOwned);
+            el.disabled = layerOwned || hostOwned;
             el.title = layerOwned
                 ? `Camera owned by runtime layer — ${layerMode} mode overrides viewer lock`
-                : deps.camLock ? 'Camera lock on — navigation disabled' : 'Camera lock off — orbit/pan enabled';
-            el.setAttribute('aria-pressed', deps.camLock ? 'true' : 'false');
+                : hostOwned
+                    ? 'Camera follows the 3ds Max viewport while the GPU Viewport is on'
+                    : locked ? 'Camera lock on — navigation disabled' : 'Camera lock off — orbit/pan enabled';
+            el.setAttribute('aria-pressed', locked ? 'true' : 'false');
             el.setAttribute('aria-label', layerOwned
                 ? 'Camera controlled by runtime layer'
-                : deps.camLock ? 'Camera lock on' : 'Camera lock off — orbit and pan');
+                : hostOwned
+                    ? 'Camera follows the 3ds Max viewport'
+                    : locked ? 'Camera lock on' : 'Camera lock off — orbit and pan');
         }
 
         function syncCameraControlAvailability() {
@@ -70,7 +89,7 @@ function createCameraSystem(deps = {}) {
                 ? deps.layerManager?.cameraControlsMode === 'viewer'
                 : layerMode === 'physical'
                     ? false
-                    : !deps.camLock;
+                    : !isCameraLocked();
             deps.controls.enabled = enabled;
             return enabled;
         }
@@ -117,7 +136,7 @@ function createCameraSystem(deps = {}) {
                         selSceneCamera.value = '0';
                     }
                     deps.bridge.send('lock_camera', { handle: selSceneCamera.value });
-                    if (restore.camera && !deps.camLock && selectedHandle === 0) {
+                    if (restore.camera && !isCameraLocked() && selectedHandle === 0) {
                         applyStandaloneCameraState(restore.camera);
                     }
                 }
@@ -185,12 +204,14 @@ function createCameraSystem(deps = {}) {
             if (layerCameraMode === 'script') return;
             // A persisted unlocked viewport still needs one authored Max camera
             // packet for its initial pose. After that seed, unlocked navigation
-            // is fully local and later Max camera packets are ignored.
+            // is fully local and later Max camera packets are ignored. A host
+            // viewport showing this frame counts as locked (isCameraLocked).
+            const locked = isCameraLocked();
             const seedUnlockedViewport = layerCameraMode === 'viewport'
-                && !deps.camLock
+                && !locked
                 && !viewportCameraSeeded;
             if (!deps.renderToImageActive
-                && !deps.camLock
+                && !locked
                 && layerCameraMode !== 'physical'
                 && !seedUnlockedViewport) return;
             if (!deps.isFiniteArray(cam?.pos, 3) || !deps.isFiniteArray(cam?.tgt, 3) || !deps.isFiniteArray(cam?.up, 3)) {

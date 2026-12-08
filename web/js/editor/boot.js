@@ -1114,6 +1114,11 @@
             applyCamera: cam => applyCamera(cam),
             renderNow: () => renderFrame(performance.now()),
             onHostSizeChanged: () => scheduleRendererResize(),
+            // The host viewport owns the camera while it shows the frame (camera_system.js).
+            onEnabledChanged: () => {
+                syncCameraLockButtonUi();
+                syncCameraControlAvailability();
+            },
             isCaptureSuspended: () => renderToImageActive,
         });
         hostBridge.onSharedBuffer('viewport_frame_buf', buffer => viewportStream.attachBuffer(buffer), { retain: true });
@@ -1763,6 +1768,7 @@
             get shaderLabFx() { return shaderLabFx; },
             get pathTracingFx() { return pathTracingFx; },
             get layerManager() { return _layerManagerRef; },
+            get viewportStream() { return viewportStream; },
             get xrRuntime() { return xrRuntime; },
             get nodeMap() { return nodeMap; },
         });

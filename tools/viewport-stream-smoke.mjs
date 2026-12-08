@@ -210,4 +210,39 @@ function makeHostBuffer(capacity) {
     assert.equal(copies.length, 1);
 }
 
+// ── The stream says when it starts and stops ─────────────────────────────────
+// The host viewport owns the camera while it shows the frame: the editor locks its own
+// navigation on this signal (camera_system.js; tools/viewport-camera-owner.playwright.js).
+{
+    const changes = [];
+    const stream = createViewportStream({ onEnabledChanged: enabled => changes.push(enabled) });
+    stream.setState({ enabled: true, width: 640, height: 360 });
+    stream.setState({ enabled: true, width: 800, height: 450 }); // a resize is not a new owner
+    assert.equal(stream.isEnabled(), true);
+    stream.setState({ enabled: false });
+    stream.setState({ enabled: false });
+    assert.deepEqual(changes, [true, false]);
+}
+
+// ── Closing the panel window does not end a running stream ───────────────────
+// The window's close button destroys the panel, and with it the frames a host viewport shows
+// (MaxJSPanel::Destroy, OnPanelClosing). While the stream runs, the window is put away instead:
+// concealed, because a hidden window stops the WebView's frame loop.
+{
+    const wndProc = readFileSync(new URL('../src/maxjs_panel_render_window.inl', import.meta.url), 'utf8');
+    const close = wndProc.match(/case WM_CLOSE:([\s\S]*?)return DefWindowProc/);
+    assert.ok(close, 'the panel window handles WM_CLOSE');
+    const guard = close[1].indexOf('p->IsViewportStreamOn()');
+    const kill = close[1].indexOf('RequestGlobalPanelKill()');
+    assert.ok(guard >= 0 && kill > guard, 'a running stream is checked before the panel is killed');
+    assert.match(close[1], /p->CloseViewportStreamPanel\(\);\s*return 0;/, 'the close stops there');
+
+    const panel = readFileSync(new URL('../src/maxjs_panel_viewport_stream.inl', import.meta.url), 'utf8');
+    const putAway = panel.match(/void CloseViewportStreamPanel\(\) \{([\s\S]*?)\n    \}/);
+    assert.ok(putAway, 'the panel has a close for a running stream');
+    assert.match(putAway[1], /SetPanelConcealed\(true\);/, 'the window is concealed');
+    assert.doesNotMatch(putAway[1], /ShowWindow|Destroy|StopViewportStream/, 'and neither hidden nor destroyed');
+    assert.match(putAway[1], /vpStreamPanelWasVisible_ = false;/, 'it stays closed when the stream stops');
+}
+
 console.log('viewport-stream-smoke: OK');

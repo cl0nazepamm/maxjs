@@ -129,6 +129,7 @@ function createViewportStream(deps = {}) {
         const sizeChanged = (previous?.width ?? 0) !== (hostSize?.width ?? 0)
             || (previous?.height ?? 0) !== (hostSize?.height ?? 0);
         if (sizeChanged || enabled !== wasEnabled) deps.onHostSizeChanged?.();
+        if (enabled !== wasEnabled) deps.onEnabledChanged?.(enabled);
     }
 
     function renderRequestedFrame() {

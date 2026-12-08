@@ -104,8 +104,8 @@ Unsupported assignments fall back to the object wire color. TSL and MaterialX co
 
 Environment support includes HDRI, authored Three.js sky, camera clipping, and sky/sun linking.
 
-Three.js **r186** adds a **Retroreflection / Strength** control to the physical
-material and **Clouds** plus optional **Cascaded shadows** to the Sky map. These
+max.js runs on Three.js **r187**. The physical material has a **Retroreflection /
+Strength** control and the Sky map has **Clouds** plus optional **Cascaded shadows**. These
 settings sync live and export with snapshots. Clouds are static for consistent
 playback; the existing sky lighting approximation remains. See
 [migration and patch notes](web/THREE_MIGRATION.md).
@@ -146,7 +146,7 @@ Exported snapshot folders can include:
 - `postfx.maxjs.json` for saved look state.
 - `vendor/` runtime dependencies.
 
-Snapshot export preserves scene hierarchy, transforms, materials, textures, lights, shadows, camera state, environment, sky, animation, runtime layers, and selected viewer UI state. PostFX coming later.
+Snapshot export preserves scene hierarchy, transforms, materials, textures, lights, shadows, camera state, environment, sky, animation, runtime layers, and selected viewer UI state. WebGPU and TSL_GL snapshots replay the enabled PostFX; WGL2 snapshots run without PostFX. Shader Lab loads from esm.sh, so it needs a network connection.
 
 Enable **Scene Cameras** to export every Max camera as a static, switchable snapshot record; this does not require animation, State Sets, or Camera Sequencer. Runtime layers can switch directly while preserving the same render camera and post-FX consumers:
 

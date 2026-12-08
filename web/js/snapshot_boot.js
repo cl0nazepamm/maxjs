@@ -1781,6 +1781,47 @@ async function bindLayerProject(root, meta, layerManager, runtimeState) {
     };
 }
 
+// ─── Phase 9b: layer material replacements ────────────────────────────
+// Layers swap synced materials in their first update(), which otherwise runs
+// inside the warm-up frames: after compileAsync() and the shadow warm-up
+// render have built and compiled every synced material. Each material a layer
+// replaces was then built twice, the first copy thrown away. Layers also copy
+// texture slots from the synced material when they install, and the material
+// builder fills a slot with a 1x1 placeholder until its image arrives (then
+// disposes the placeholder), so a layer that installs early keeps a dead
+// placeholder. Wait for the scene textures (capped), then run one layer update
+// so the replacements are on the meshes before anything compiles.
+const LAYER_TEXTURE_WAIT_MAX_MS = 15000;
+
+async function waitForSceneTextures(textureCache, maxMs = LAYER_TEXTURE_WAIT_MAX_MS) {
+    const start = performance.now();
+    const pendingCount = () => {
+        let pending = 0;
+        for (const entry of textureCache?.values?.() ?? []) {
+            if (entry && !entry.loaded && !entry.failed) pending++;
+        }
+        return pending;
+    };
+    let pending = pendingCount();
+    while (pending > 0 && performance.now() - start < maxMs) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        pending = pendingCount();
+    }
+    return { pending, waitedMs: Math.round(performance.now() - start) };
+}
+
+async function installLayerReplacements(layerManager, textureCache) {
+    const wait = await waitForSceneTextures(textureCache);
+    if (wait.pending > 0) {
+        console.warn(`[snapshot_boot] ${wait.pending} texture(s) still loading after ${wait.waitedMs} ms; layers install without them`);
+    }
+    try {
+        layerManager?.update?.(0, 0);
+    } catch (error) {
+        console.warn('[snapshot_boot] layer pre-install update failed', error);
+    }
+}
+
 // ─── Phase 10: render loop ────────────────────────────────────────────
 // PowerShot infrared / NightShot sense NIR: IR illuminators light up
 // (ir_emitters.js) and, on node renderers, the scene renders as three NIR bands
@@ -2281,6 +2322,11 @@ export async function boot({ root = '.', canvas, options = {} } = {}) {
     restoreSnapshotTransformOverrides(runtimeSceneState, layerReplay.mountedIds, layerManager);
     animationSystem.invalidateTargets();
     studioLighting?.refreshSceneBindings?.();
+
+    // Phase 9b: layer material replacements go on before the first compile.
+    if (layerReplay.mounted > 0) {
+        await installLayerReplacements(layerManager, materialBuilder.textureCache);
+    }
 
     // Phase 10: run
     const stopLoop = await startRenderLoop({

@@ -2127,6 +2127,8 @@ function createPostFxGlue(deps = {}) {
                     deps.btnLightProbe.classList.toggle('active', deps.lightProbeEnabled);
                     deps.applyLightProbeState();
                     if (deps.lightProbeEnabled) deps.refreshLightProbeFromCurrentHDRI();
+                    // The panel's On/Off was drawn at build time from the default.
+                    window.__maxjsSyncProbesPanel?.();
                 }
                 if (typeof saved.lightMode === 'boolean') {
                     deps.lightMode = saved.lightMode;
